@@ -377,7 +377,9 @@ async def llm_check(
             ),
             return_exceptions=True,
         )
-        samples += [result[:2] for result in further if isinstance(result, tuple)]
+        samples += [
+            (result.prob, result.reasoning) for result in further if isinstance(result, Verdict)
+        ]
         samples.sort(key=lambda sample: sample[0])
         prob, reasoning = samples[(len(samples) - 1) // 2]
         logger.info(
