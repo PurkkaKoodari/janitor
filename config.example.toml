@@ -113,8 +113,10 @@ Almost always spam:
 - Investment and cryptocurrency promotion
 - Pretending to give away a camera and directing to an email address
 - Anything in Chinese or Russian referring to earning money
+- Job offers in Chinese or Russian
 - Any short message in Chinese that mentions a Telegram @username, even if it seems legitimate
 - Short nonsense messages in Chinese
+- @mentioning bots with random-looking usernames
 - Online casinos
 - Pornography
 - "Looking for fun" type romance scams without any details such as date or city
@@ -154,6 +156,12 @@ multisample_threshold = 0.25
 # multisample_count should be odd to avoid ties.
 # Set to 0 or 1 to disable multisampling.
 multisample_count = 3
+
+# If a message did not reach multisample_threshold, but a later matching message within this
+# many days gets flagged as spam, forcibly multisample the earlier message again to see if it
+# was missed, deleting/banning it if so. Requires multisampling. Set to 0 to disable.
+# Keep this at most 2, as Telegram only allows bots to delete messages up to 48 hours old.
+missed_resample_days = 2
 
 # If true, the bot will send the super admin a message every time the LLM provider in OpenRouter
 # causes errors, such as timing out, returning invalid JSON or returning no reasoning.

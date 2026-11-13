@@ -40,7 +40,7 @@ from openrouter.errors import (
 
 from janitorbot.config import LLMConfig, cfg
 from janitorbot.log import logger
-from janitorbot.models import Verdict
+from janitorbot.models import Sample, Verdict
 from janitorbot.util import spawn_task
 
 or_client = openrouter.OpenRouter(api_key=cfg.llm.openrouter_key)
@@ -355,7 +355,7 @@ async def llm_check(
         exc = ValueError("No reasoning returned by OpenRouter")
         _handle_llm_error_async(task, exc, fatal=False, report=report_error, llm_cfg=llm_cfg)
 
-    samples = [(prob, reasoning)]
+    verdict = Verdict.from_samples([Sample(prob, reasoning, fresh=True)], llm_cfg.threshold)
 
     # Multisample if the probability is above the threshold and this is the initial call.
     if not recursive and llm_cfg.multisample_count >= 2 and prob >= llm_cfg.multisample_threshold:
@@ -364,35 +364,56 @@ async def llm_check(
             prob,
             llm_cfg.multisample_count - 1,
         )
-        further = await asyncio.gather(
-            *(
-                llm_check(
-                    user_message,
-                    system_prompt,
-                    llm_cfg=llm_cfg,
-                    recursive=True,
-                    report_error=report_error,
-                )
-                for _ in range(llm_cfg.multisample_count - 1)
-            ),
-            return_exceptions=True,
-        )
-        samples += [
-            (result.prob, result.reasoning) for result in further if isinstance(result, Verdict)
-        ]
-        samples.sort(key=lambda sample: sample[0])
-        prob, reasoning = samples[(len(samples) - 1) // 2]
-        logger.info(
-            "Median spam probability: %.2f (%d sample(s))",
-            prob,
-            len(samples),
+        return await llm_multisample(
+            user_message,
+            system_prompt,
+            verdict,
+            llm_cfg.multisample_count,
+            llm_cfg=llm_cfg,
+            report_error=report_error,
         )
 
-    return Verdict(
-        cached=False,
-        prob=prob,
-        spam=prob >= llm_cfg.threshold,
-        reasoning=reasoning,
-        samples_to_store=samples,
-        sample_probs=sorted(prob for prob, _ in samples),
+    return verdict
+
+
+async def llm_multisample(
+    user_message: str,
+    system_prompt: str,
+    original_verdict: Verdict | None,
+    count: int,
+    *,
+    llm_cfg: LLMConfig = cfg.llm,
+    report_error: Callable[[LLMError], Awaitable[None]] | None = None,
+) -> Verdict:
+    """
+    Extend the samples of the original verdict (which may have none) to the given total count by
+    checking the message with the LLM in parallel, and return the verdict of their median.
+    """
+    samples = list(original_verdict.samples) if original_verdict else []
+    count -= len(samples)
+
+    if original_verdict and count < 1:
+        return original_verdict
+
+    verdicts = await asyncio.gather(
+        *(
+            llm_check(
+                user_message,
+                system_prompt,
+                llm_cfg=llm_cfg,
+                recursive=True,
+                report_error=report_error,
+            )
+            for _ in range(count)
+        ),
+        return_exceptions=True,
     )
+    samples += [
+        sample for result in verdicts if isinstance(result, Verdict) for sample in result.samples
+    ]
+    if not samples:
+        # Every sample failed and there were none to begin with.
+        raise next(result for result in verdicts if isinstance(result, BaseException))
+    verdict = Verdict.from_samples(samples, llm_cfg.threshold)
+    logger.info("Median spam probability: %.2f (%d sample(s))", verdict.prob, len(samples))
+    return verdict

@@ -17,40 +17,48 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import random, re
-from dataclasses import dataclass
-from typing import cast
+import asyncio, random, re, time
+from dataclasses import dataclass, replace
 
-from telegram import Bot, Message, ReplyParameters, User
+from telegram import Bot, Message
 from telegram.error import TelegramError
 
 from janitorbot.channel import bulk_delete, delete_mirrors
 from janitorbot.config import LLMConfig, cfg
 from janitorbot.db import (
+    RecordedCheck,
     cached_verdict,
     chat_mode,
     chat_purpose,
     content_hash,
     effective_admins,
+    effective_moderated_chats,
     effective_spam_checked_chats,
     is_established_user,
     is_new_user,
-    mentioning_message_ids,
+    mentioning_messages,
+    missed_spam_candidates,
     recent_spam_count,
     record_message_check,
+    reserve_check,
     system_prompt_hash,
     text_hash,
     user_message_ids,
 )
-from janitorbot.llm import DeferredLLMError, LLMError, Verdict, llm_check
+from janitorbot.llm import DeferredLLMError, LLMError, Verdict, llm_check, llm_multisample
 from janitorbot.log import logger, message_logging
 from janitorbot.messages import (
     CYRILLIC_WORD_REGEX,
     ParsedMessage,
-    extract_mentions,
     llm_user_message,
+    message_source,
 )
+from janitorbot.models import MessageSource
+from janitorbot.names import fetch_chat_name, fetch_user_name
 from janitorbot.util import spawn_task
+
+# How far back the messages of a guest bot's caller are acted on when the bot sends spam.
+GUEST_CALL_MAX_AGE = 86400
 
 
 @dataclass
@@ -82,48 +90,51 @@ class LLMInput(LLMContent):
     sp_hash: bytes
 
 
-def prepare_llm_input(prepared: LLMContent, purpose: str, llm_cfg: LLMConfig) -> LLMInput:
+def prepare_llm_input(content: LLMContent, purpose: str, llm_cfg: LLMConfig) -> LLMInput:
     """Prepare the message for LLM checking, with the system prompt and its hash."""
     system_prompt = llm_cfg.system_prompt.format(purpose=purpose)
     return LLMInput(
-        text=prepared.text,
-        user_message=prepared.user_message,
-        c_hash=prepared.c_hash,
-        llm_viable=prepared.llm_viable,
+        text=content.text,
+        user_message=content.user_message,
+        c_hash=content.c_hash,
+        llm_viable=content.llm_viable,
         system_prompt=system_prompt,
         sp_hash=system_prompt_hash(system_prompt, llm_cfg),
     )
 
 
 def record_checked_message(
-    msg: Message,
-    prepared: ParsedMessage | LLMContent,
+    source: MessageSource,
+    content: ParsedMessage | LLMContent | None,
     verdict: Verdict,
     *,
     primary: bool = True,
-) -> None:
+    keep_samples: bool = False,
+) -> bool:
     """
     Store the result of spam checking the message in the database, with either the LLM samples or
-    the non-LLM reasoning. Non-primary checks don't affect the message's verdict.
+    the non-LLM reasoning. Non-primary checks don't affect the message's verdict. If keep_samples,
+    a fully cached verdict stores each reused sample instead of only the median.
+
+    Return whether any previous verdict of the message was spam, i.e. it was already acted on.
+
+    Content is None for earlier messages acted on without their content, recorded without hashes.
     """
-    record_message_check(
-        chat_id=msg.chat.id,
-        message_id=msg.message_id,
-        user_id=cast(User, msg.from_user).id,
-        timestamp=int(msg.date.timestamp()),
-        mentions=extract_mentions(msg),
+    return record_message_check(
+        source=source,
         verdict=verdict,
-        t_hash=text_hash(prepared.text),
-        sp_hash=prepared.sp_hash if isinstance(prepared, LLMInput) else None,
-        c_hash=prepared.c_hash if isinstance(prepared, LLMContent) else None,
+        t_hash=text_hash(content.text) if content else None,
+        sp_hash=content.sp_hash if isinstance(content, LLMInput) else None,
+        c_hash=content.c_hash if isinstance(content, LLMContent) else None,
         primary=primary,
+        keep_samples=keep_samples,
     )
 
 
 async def run_a_b_test(
     bot: Bot,
-    msg: Message,
-    prepared: LLMInput,
+    source: MessageSource,
+    content: LLMInput,
     b_cfg: LLMConfig,
     a_verdict: Verdict,
     reevaluate: bool,
@@ -138,14 +149,12 @@ async def run_a_b_test(
         # Report to the super admin if configured.
         if error.should_report and not cfg.quiet:
             await bot.send_message(
-                **msg.build_reply_arguments(
-                    target_chat_id=cfg.admins[0], allow_sending_without_reply=True
-                ),
+                **source.reply_arguments(cfg.admins[0]),
                 text=f"A/B test: {error}"[:4095],
             )
 
     b_verdict = (
-        None if reevaluate else cached_verdict(prepared.sp_hash, prepared.c_hash, b_cfg.threshold)
+        None if reevaluate else cached_verdict(content.sp_hash, content.c_hash, b_cfg.threshold)
     )
 
     if a_verdict.cached and b_verdict:
@@ -157,17 +166,17 @@ async def run_a_b_test(
     else:
         try:
             logger.info("LLM checking message with A/B test config...")
-            with message_logging(msg.chat.id, msg.message_id, extra="a_b_test"):
+            with message_logging(source.chat_id, source.message_id, extra="a_b_test"):
                 b_verdict = await llm_check(
-                    prepared.user_message,
-                    prepared.system_prompt,
+                    content.user_message,
+                    content.system_prompt,
                     llm_cfg=b_cfg,
                     report_error=report_error,
                 )
         except DeferredLLMError:
             # Will be reported asynchronously by report_error.
             return
-        record_checked_message(msg, prepared, b_verdict, primary=False)
+        record_checked_message(source, content, b_verdict, primary=False)
 
     logger.info(
         "A/B test: A spam probability %.2f (%s), B spam probability %.2f (%s)",
@@ -180,7 +189,7 @@ async def run_a_b_test(
         return
 
     await bot.send_message(
-        **msg.build_reply_arguments(target_chat_id=target, allow_sending_without_reply=True),
+        **source.reply_arguments(target),
         text=f"A/B test verdicts differ:\n"
         f"A: {a_verdict.spam_str}, probability {a_verdict.sample_range}\n"
         f"B: {b_verdict.spam_str}, probability {b_verdict.sample_range}\n"
@@ -188,32 +197,144 @@ async def run_a_b_test(
     )
 
 
+# Check IDs of earlier messages currently being resampled, to avoid resampling them concurrently.
+_resampling = dict[int, asyncio.Task[None]]()
+
+
+def resample_missed_spam(bot: Bot, content: LLMContent) -> None:
+    """
+    If multisampling is enabled, resample earlier messages in moderated chats with the same content
+    hash that were deemed not spam by fewer samples than the multisample count (including cached
+    verdicts from too few samples), and delete/ban them if
+    they now turn out to be spam.
+    """
+    if cfg.llm.multisample_count < 2 or cfg.llm.missed_resample_days <= 0:
+        return
+
+    # Clean up the resampling tasks of earlier messages that have completed.
+    for check_id, task in list(_resampling.items()):
+        if task.done():
+            del _resampling[check_id]
+
+    since = int(time.time() - cfg.llm.missed_resample_days * 86400)
+    moderated = effective_moderated_chats()
+    # Messages outside moderated chats (including evaluations by admins) are not worth resampling.
+    # Also skip messages that are already being resampled.
+    candidates = [
+        check
+        for check in missed_spam_candidates(content.c_hash, since, cfg.llm.multisample_count)
+        if check.chat_id in moderated and not _resampling.get(check.check_id)
+    ]
+    if not candidates:
+        return
+
+    # Group the messages by current system prompt, as each group has identical LLM input.
+    groups: dict[bytes, tuple[LLMInput, list[RecordedCheck]]] = {}
+    for check in candidates:
+        llm_input = prepare_llm_input(content, chat_purpose(check.chat_id), cfg.llm)
+        groups.setdefault(llm_input.sp_hash, (llm_input, []))[1].append(check)
+
+    logger.info(
+        "Resampling %d earlier verdicts with only one non-spam sample in %d group(s)",
+        len(candidates),
+        len(groups),
+    )
+    for llm_input, checks in groups.values():
+        task = spawn_task(resample_group(bot, llm_input, checks), "spam resampling")
+        for check in checks:
+            _resampling[check.check_id] = task
+
+
+async def resample_group(bot: Bot, content: LLMInput, checks: list[RecordedCheck]) -> None:
+    """
+    Resample earlier messages with identical LLM input deemed not spam by too few LLM samples, in
+    case it was a fluke. Recorded samples are reused, and new samples are only
+    taken (and recorded for the first message) if there are not enough. The resulting verdict
+    applies to all messages: spam is acted on, and non-spam is recorded with each sample, so the
+    messages are no longer resampling candidates.
+    """
+    first = checks[0].source
+
+    async def report_error(error: LLMError) -> None:
+        # Report to the super admin if configured.
+        if error.should_report and not cfg.quiet:
+            await bot.send_message(
+                **first.reply_arguments(cfg.admins[0]),
+                text=f"Error in resampling: {error}"[:4095],
+            )
+
+    with message_logging(first.chat_id, first.message_id, extra="resample"):
+        recorded = cached_verdict(content.sp_hash, content.c_hash, cfg.llm.threshold)
+        logger.info(
+            "Resampling LLM (%d recorded sample(s), median %.2f)...",
+            len(recorded.samples) if recorded else 0,
+            recorded.prob if recorded else 0.0,
+        )
+        try:
+            verdict = await llm_multisample(
+                content.user_message,
+                content.system_prompt,
+                recorded,
+                cfg.llm.multisample_count,
+                report_error=report_error,
+            )
+        except DeferredLLMError:
+            # Will be reported asynchronously by report_error.
+            return
+
+    # Any new samples are recorded for the first message, so the rest reuse them.
+    reused = replace(verdict, samples=[replace(sample, fresh=False) for sample in verdict.samples])
+
+    if not verdict.spam:
+        # Store the verdict for every message; attempt_delete_ban stores spam verdicts.
+        record_checked_message(first, content, verdict, keep_samples=True)
+        for check in checks[1:]:
+            record_checked_message(check.source, content, reused, keep_samples=True)
+        return
+
+    with message_logging(first.chat_id, first.message_id, extra="resample"):
+        logger.info("Earlier message(s) are spam after resampling!")
+        note = "(reevaluated after a similar message was flagged as spam)"
+        await attempt_delete_ban(bot, first, content, verdict, note=note)
+
+    for check in checks[1:]:
+        with message_logging(check.chat_id, check.message_id, extra="resample"):
+            await attempt_delete_ban(bot, check.source, content, reused, note=note)
+
+
 async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
     """
-    Check the message for spam and react to spam.
+    Check the message for spam and react to spam. A placeholder check is recorded while checking,
+    so that the message can be acted on (e.g. as a guest bot call) before the check completes.
 
     Returns True if the message is likely not spam, False if it is likely spam.
     """
-    chat_id = msg.chat.id
-    sender = cast(User, msg.from_user)
-    is_evaluation = msg.chat.id in effective_admins()
+    source = message_source(msg)
+    # Debug mode records no verdict to fill in the placeholder with.
+    if not parsed.debug:
+        source = replace(source, check_id=reserve_check(source))
+    chat_id = source.chat_id
+    is_evaluation = chat_id in effective_admins()
 
     # Check for forwarded special cases of spam, and react to them.
     # If the message is likely spam, don't process it further.
     if (
         cfg.spam.forwarded_story
-        and msg.chat.id in effective_spam_checked_chats()
+        and chat_id in effective_spam_checked_chats()
         and msg.story
-        and msg.story.chat.id != sender.id
+        and msg.story.chat.id != source.sender_id
     ):
-        await attempt_delete_ban(bot, msg, parsed, reasoning="Forwarded story")
+        await attempt_delete_ban(bot, source, parsed, reasoning="Forwarded story")
         return False
 
     fwd_from_channel = msg.forward_origin and msg.forward_origin.type == "channel"
-    if msg.chat.id in effective_spam_checked_chats() and fwd_from_channel:
+    if chat_id in effective_spam_checked_chats() and fwd_from_channel:
         if cfg.spam.channel_forwarded_with_keyboard and msg.reply_markup:
             await attempt_delete_ban(
-                bot, msg, parsed, reasoning="Forwarded message from channel with inline keyboard"
+                bot,
+                source,
+                parsed,
+                reasoning="Forwarded message from channel with inline keyboard",
             )
             return False
         if (
@@ -224,7 +345,7 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
         ):
             await attempt_delete_ban(
                 bot,
-                msg,
+                source,
                 parsed,
                 reasoning="Forwarded message from channel with Cyrillic and suspicious links",
             )
@@ -242,7 +363,7 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
             (regex for regex in cfg.spam.regex if re.search(regex, parsed.text, re.I)), None
         )
         await attempt_delete_ban(
-            bot, msg, parsed, reasoning=f"Matched spam regex: {matching_regex}"
+            bot, source, parsed, reasoning=f"Matched spam regex: {matching_regex}"
         )
         return False
 
@@ -251,15 +372,14 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
         purpose = parsed.purpose
         logger.info("Using custom purpose from admin: %s", purpose)
     else:
-        purpose = chat_purpose(msg.chat.id)
+        purpose = chat_purpose(chat_id)
 
     prepared = prepare_llm_input(await prepare_llm_content(parsed), purpose, cfg.llm)
 
     if parsed.debug:
         logger.info("Debug mode, sending system prompt to admin.")
         await bot.send_message(
-            chat_id=sender.id,
-            reply_parameters=ReplyParameters(chat_id=msg.chat.id, message_id=msg.message_id),
+            **source.reply_arguments(chat_id),
             text=f"System prompt:\n{prepared.system_prompt}\n\nMessage:\n{prepared.user_message}"[
                 :4095
             ],
@@ -269,15 +389,16 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
     # If the message has too little data to check, skip the LLM and assume it's not spam.
     if not prepared.llm_viable:
         logger.info("Short message, skipping LLM check!")
-        record_checked_message(
-            msg, prepared, Verdict(spam=False, reasoning="Short message, skipped LLM check")
+        # A message already acted on as spam (e.g. as a guest bot call) must not be forwarded.
+        already_spam = record_checked_message(
+            source, prepared, Verdict(spam=False, reasoning="Short message, skipped LLM check")
         )
         if is_evaluation:
-            await msg.reply_text(
-                f"The message is short enough (< {cfg.llm.min_length} characters) to be assumed not spam.",
-                do_quote=True,
+            await bot.send_message(
+                **source.reply_arguments(chat_id),
+                text=f"The message is short enough (< {cfg.llm.min_length} characters) to be assumed not spam.",
             )
-        return True
+        return not already_spam
 
     # Reuse the verdict of an identical earlier message checked with the same system prompt.
     if parsed.reevaluate:
@@ -296,68 +417,63 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
                 # Record fatal errors in the database.
                 if error.fatal:
                     record_checked_message(
-                        msg,
-                        prepared,
-                        Verdict(spam=False, reasoning=str(error)),
+                        source, prepared, Verdict(spam=False, reasoning=str(error))
                     )
                 # Report to the super admin if configured.
                 reported_to = None
                 if error.should_report and not cfg.quiet:
                     reported_to = cfg.admins[0]
                     await bot.send_message(
-                        chat_id=cfg.admins[0],
-                        reply_parameters=ReplyParameters(
-                            chat_id=msg.chat.id, message_id=msg.message_id
-                        ),
+                        **source.reply_arguments(cfg.admins[0]),
                         text=str(error)[:4095],
                     )
                 # Always report fatal errors in evaluations to the evaluating admin.
-                if error.fatal and is_evaluation and sender.id != reported_to:
-                    await msg.reply_text(str(error)[:4095], do_quote=True)
+                if error.fatal and is_evaluation and source.sender_id != reported_to:
+                    await bot.send_message(
+                        **source.reply_arguments(source.sender_id),
+                        text=str(error)[:4095],
+                    )
 
             logger.info("LLM checking message...")
             verdict = await llm_check(
                 prepared.user_message, prepared.system_prompt, report_error=report_error
             )
 
-        # Store the verdict.
-        record_checked_message(msg, prepared, verdict)
-
+        already_spam = False
         if verdict.spam:
             # Likely spam, delete and ban, and send the reasoning to the monitor chat for review.
-            await attempt_delete_ban(bot, msg, prepared, verdict)
+            await attempt_delete_ban(bot, source, prepared, verdict)
         else:
+            # Store the verdict; attempt_delete_ban stores spam verdicts. A message already acted
+            # on as spam (e.g. as a guest bot call) must not be forwarded.
+            already_spam = record_checked_message(source, prepared, verdict)
             if is_evaluation or cfg.debug:
                 # Not spam, but still send the reasoning to the admin(s) for debugging/evaluation.
                 # Reply to the sender if in DMs, otherwise send to the super admin.
-                target = sender.id if is_evaluation else cfg.admins[0]
+                target = source.sender_id if is_evaluation else cfg.admins[0]
                 await bot.send_message(
-                    **msg.build_reply_arguments(
-                        target_chat_id=target, allow_sending_without_reply=True
-                    ),
+                    **source.reply_arguments(target),
                     text=f"Spam probability: {verdict.sample_range}"
                     f"\nReasoning: {verdict.reasoning}"[:4095],
                 )
+
+        if verdict.spam and not verdict.cached:
+            # Resample earlier identical messages that may have received a false negative and not resampled.
+            resample_missed_spam(bot, prepared)
 
         if (
             not cfg.quiet
             and cfg.llm.outlier_threshold < 1.0
             and not verdict.cached
-            and len(verdict.samples_to_store) >= 2
+            and len(verdict.samples) >= 2
         ):
             # Attempt to detect outliers in the sampling in case there's room for improvement in the system prompt.
-            for sample_prob, sample_reasoning in (
-                verdict.samples_to_store[0],
-                verdict.samples_to_store[-1],
-            ):
-                if abs(sample_prob - verdict.prob) >= cfg.llm.outlier_threshold:
+            for sample in (verdict.samples[0], verdict.samples[-1]):
+                if abs(sample.prob - verdict.prob) >= cfg.llm.outlier_threshold:
                     await bot.send_message(
-                        chat_id=cfg.admins[0],
-                        reply_parameters=ReplyParameters(
-                            chat_id=msg.chat.id, message_id=msg.message_id
-                        ),
-                        text=f"Outlier in sampling: {sample_prob:.2f} vs median {verdict.prob:.2f}\n"
-                        f"Reasoning: {sample_reasoning}"[:4095],
+                        **source.reply_arguments(cfg.admins[0]),
+                        text=f"Outlier in sampling: {sample.prob:.2f} vs median {verdict.prob:.2f}\n"
+                        f"Reasoning: {sample.reasoning}"[:4095],
                     )
 
         # Run an A/B test in the background if configured. Report to the evaluating admin if
@@ -372,17 +488,17 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
                 spawn_task(
                     run_a_b_test(
                         bot,
-                        msg,
+                        source,
                         prepare_llm_input(prepared, purpose, a_b_llm_cfg),
                         a_b_llm_cfg,
                         a_verdict=verdict,
                         reevaluate=parsed.reevaluate,
-                        target=sender.id if is_evaluation else cfg.admins[0],
+                        target=source.sender_id if is_evaluation else cfg.admins[0],
                     ),
                     "A/B test",
                 )
 
-        return not verdict.spam
+        return not verdict.spam and not already_spam
     except DeferredLLMError:
         # Fail open to avoid false positives. Will be reported asynchronously by report_error.
         return True
@@ -394,131 +510,132 @@ async def delete_messages(bot: Bot, chat_id: int, message_ids: list[int], what: 
     await delete_mirrors(bot, chat_id, message_ids)
 
 
-async def ban_user(bot: Bot, msg: Message, user: User) -> None:
+async def ban_user(bot: Bot, chat_id: int, user_id: int) -> None:
     """
-    Ban the user from the message's chat and delete their join messages there, or all their
-    messages there if they are a new user.
+    Ban the user from the chat and delete their join messages there, or all their messages there
+    if they are a new user.
     """
-    await msg.chat.ban_member(user_id=user.id)
-    if is_new_user(msg.chat.id, user.id):
+    await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
+    if is_new_user(chat_id, user_id):
         await delete_messages(
             bot,
-            msg.chat.id,
-            user_message_ids(msg.chat.id, user.id),
+            chat_id,
+            user_message_ids(chat_id, user_id),
             "message(s) of banned new user",
         )
     else:
         await delete_messages(
             bot,
-            msg.chat.id,
-            user_message_ids(msg.chat.id, user.id, joins_only=True),
+            chat_id,
+            user_message_ids(chat_id, user_id, joins_only=True),
             "join message(s) of banned user",
         )
 
 
+async def ban_unless_established(bot: Bot, chat_id: int, user_id: int) -> str | None:
+    """
+    Ban the user from the chat unless they are an established user without recent repeated spam.
+    Return the reason the user was not banned, or None if they were banned.
+    """
+    if (
+        is_established_user(user_id)
+        and recent_spam_count(user_id) < cfg.established_user.ban_threshold_messages
+    ):
+        # TODO: Once python-telegram-bot supports ephemeral messages
+        # (bot API 10.3), send one to warn the user and contact cfg.admin_name.
+        return "(established user, not banned)"
+    try:
+        await ban_user(bot, chat_id, user_id)
+    except TelegramError as ex:
+        return f"Failed to ban: {ex}"
+    return None
+
+
 async def attempt_delete_ban(
     bot: Bot,
-    msg: Message,
-    prepared: ParsedMessage | LLMContent,
+    source: MessageSource,
+    content: ParsedMessage | LLMContent | None,
     reasoning: str | Verdict,
-):
+    *,
+    note: str | None = None,
+) -> None:
     """
-    Attempt to delete the message and ban the sender, and forward the message to the monitor chat with the reasoning.
+    Attempt to delete the message and ban the sender, and forward the message to the monitor chat
+    with the reasoning and the optional note. If the message was sent by a guest bot, also act on
+    the caller's messages calling the bot, or ban the caller directly if there are none.
 
-    If reasoning is a string, the message is recorded as spam with the non-LLM reasoning; LLM checks
-    record their samples themselves.
+    The spam verdict, or the non-LLM reasoning, is recorded first. If any previous verdict of the
+    message was spam, it was already acted on (or reported in test mode), so nothing else
+    is done.
     """
-    if isinstance(reasoning, str):
-        verdict = Verdict(spam=True, reasoning=reasoning)
-        record_checked_message(msg, prepared, verdict)
-    else:
-        # The LLM path also records non-spam verdicts, so it already records all checks itself.
-        verdict = reasoning
+    verdict = Verdict(spam=True, reasoning=reasoning) if isinstance(reasoning, str) else reasoning
+    if record_checked_message(source, content, verdict):
+        logger.info("Message was already acted on, not acting again.")
+        return
 
-    sender = cast(User, msg.from_user)
-    caller = msg.guest_bot_caller_user
+    chat_id = source.chat_id
+    caller_id = source.caller_id
     from_admin = (
-        sender.id
-        if sender.id in effective_admins()
-        else caller.id if (caller and caller.id in effective_admins()) else None
+        source.sender_id
+        if source.sender_id in effective_admins()
+        else caller_id if caller_id in effective_admins() else None
     )
     monitor = from_admin or cfg.chats.monitor
+    is_admin_dm = bool(from_admin) and chat_id == monitor
 
     reply_to = None
-    if monitor == msg.chat.id:
+    if is_admin_dm:
         # Evaluations are replied to directly, no need to forward the message to the admin.
-        reply_to = msg.message_id
+        reply_to = source.message_id
     elif monitor:
         try:
-            fwd_msg = await msg.forward(chat_id=monitor)
+            fwd_msg = await bot.forward_message(
+                chat_id=monitor, from_chat_id=chat_id, message_id=source.message_id
+            )
             reply_to = fwd_msg.message_id
         except TelegramError:
             logger.warning("Failed to forward message to monitor chat", exc_info=True)
 
     no_delete = ""
     no_ban = ""
-    simulation = from_admin or msg.chat.id not in effective_spam_checked_chats()
-    if simulation:
-        no_ban = "(simulation, would have been deleted/banned)"
+    if is_admin_dm:
+        mode = "test"
+        no_ban = "(would have been deleted/banned)"
+    elif chat_id not in effective_spam_checked_chats():
+        mode = "test"
+        no_ban = "(moderation disabled for this chat)"
+    elif from_admin:
+        mode = "test"
+        no_ban = "(from an admin, would have been deleted/banned)"
     else:
-        mode = chat_mode(msg.chat.id)
+        mode = chat_mode(chat_id)
         if mode == "test":
             no_ban = "(test mode, no action taken)"
-        else:
-            try:
-                await msg.delete()
-            except TelegramError as ex:
-                no_delete = f"Failed to delete: {ex}"
-            # The message may have been mirrored before being edited into spam.
-            await delete_mirrors(bot, msg.chat.id, [msg.message_id])
-            if caller and sender.username:
-                # Also make sure to delete the calling messages.
-                await delete_messages(
-                    bot,
-                    msg.chat.id,
-                    mentioning_message_ids(msg.chat.id, caller.id, sender.username.lower()),
-                    "message(s) of caller mentioning the bot",
-                )
-            if mode != "ban":
-                no_ban = "(banning disabled for this chat)"
-            elif (
-                is_established_user(sender.id)
-                and recent_spam_count(sender.id) < cfg.established_user.ban_threshold_messages
-            ):
-                # TODO: Once python-telegram-bot supports ephemeral messages
-                # (bot API 10.3), send one to warn the user and contact cfg.admin_name.
-                no_ban = "(established user, not banned)"
-            else:
-                try:
-                    await ban_user(bot, msg, sender)
-                except TelegramError as ex:
-                    no_ban = f"Failed to ban: {ex}"
+        elif mode == "delete":
+            no_ban = "(banning disabled for this chat)"
 
-    caller_ban_text = None
-    if caller:
-        caller_name = caller.name
-        if simulation:
-            caller_ban_text = (
-                f"(simulation, would have also banned {caller_name} for calling the bot)"
-            )
-        else:
-            try:
-                await ban_user(bot, msg, caller)
-                caller_ban_text = f"Also banned {caller_name} for calling the bot!"
-            except TelegramError as ex:
-                caller_ban_text = f"Failed to ban caller {caller_name}: {ex}"
+    if mode != "test":
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=source.message_id)
+        except TelegramError as ex:
+            no_delete = f"Failed to delete: {ex}"
+        # The message may have been mirrored before being edited into spam.
+        await delete_mirrors(bot, chat_id, [source.message_id])
+
+    if mode == "ban":
+        no_ban = await ban_unless_established(bot, chat_id, source.sender_id) or ""
+
+    # Fetch user and chat names if acting on an older message.
+    chat_name = source.chat_name or await fetch_chat_name(bot, chat_id)
+    sender_name = source.sender_name or await fetch_user_name(bot, chat_id, source.sender_id)
 
     if monitor:
-        user_name = sender.name
-        chat_name = (
-            (msg.chat.username and "@" + msg.chat.username)
-            or msg.chat.effective_name
-            or str(msg.chat.id)
-        )
         parts: list[str] = []
-        if monitor != msg.chat.id:
-            parts.append(f"Posted by {user_name} in {chat_name}")
-        if verdict.sample_probs:
+        if not is_admin_dm:
+            parts.append(f"Posted by {sender_name} in {chat_name}")
+        if note:
+            parts.append(note)
+        if verdict.samples:
             parts.append(f"Spam probability: {verdict.sample_range}")
         if no_delete:
             parts.append(no_delete)
@@ -532,9 +649,27 @@ async def attempt_delete_ban(
             text="\n".join(parts)[:4095],
         )
 
-    if monitor and caller_ban_text:
-        await bot.send_message(
-            chat_id=monitor,
-            reply_to_message_id=reply_to,
-            text=caller_ban_text,
-        )
+    if caller_id is not None:
+        # Also act on the caller's messages calling the bot.
+        calls = []
+        if sender_name.username is not None:
+            since = source.timestamp - GUEST_CALL_MAX_AGE
+            calls = mentioning_messages(chat_id, caller_id, sender_name.username.lower(), since)
+            for call in calls:
+                await attempt_delete_ban(
+                    bot, call, None, f"Called guest bot {sender_name} that sent spam"
+                )
+        if not calls and mode == "ban":
+            # No calling messages to act on, so ban the caller directly.
+            caller_name = await fetch_user_name(bot, chat_id, caller_id)
+            no_ban = await ban_unless_established(bot, chat_id, caller_id)
+            if monitor:
+                await bot.send_message(
+                    chat_id=monitor,
+                    reply_to_message_id=reply_to,
+                    text=(
+                        f"Failed to ban {caller_name} for calling the bot: {no_ban}"
+                        if no_ban
+                        else f"Also banned {caller_name} for calling the bot!"
+                    ),
+                )

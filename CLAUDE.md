@@ -38,11 +38,12 @@ The bot logic lives in the `janitorbot/` package, split into focused modules. Co
 
 - `janitorbot/log.py` — logging setup and the per-message `logger` proxy
 - `janitorbot/util.py` — `spawn_task` for tracked fire-and-forget background tasks
-- `janitorbot/models.py` — shared data classes, such as the `Verdict` of a spam check
+- `janitorbot/models.py` — shared data classes, such as the `Verdict` of a spam check and the `MessageSource` (metadata for recording and acting on messages)
 - `janitorbot/config.py` — Pydantic config models and the `cfg` loaded from `config.toml`
 - `janitorbot/db.py` — SQLite connection, table setup, and the `effective_*` / `chat_purpose` / `chat_mode` helpers
 - `janitorbot/llm.py` — LLM calls and OpenRouter request/response/error handling
-- `janitorbot/messages.py` — message parsing, including complex admin commands and LLM input preparation
+- `janitorbot/messages.py` — message parsing into a `ParsedMessage` and a `MessageSource`, including complex admin commands and LLM input preparation
+- `janitorbot/names.py` — `ChatName` / `UserName` display names and their fetch helpers
 - `janitorbot/channel.py` — bulk message deletion, channel mirror deletion, and `forward_to_channel` / `edit_in_channel`: forwarding source messages (and edits) to the channel, only after spam checks pass
 - `janitorbot/state.py` — in-memory per-user state stored in PTB user data, such as pending admin commands waiting for the admin's next message
 - `janitorbot/spam.py` — spam detection and delete/ban actions
@@ -73,11 +74,12 @@ The bot logic lives in the `janitorbot/` package, split into focused modules. Co
    - Messages shorter than `llm.min_length` skip LLM
    - LLM call via OpenRouter returns `{"prob": float}` using structured JSON output
    - If `prob >= threshold`, calls `attempt_delete_ban`
+   - If a fresh LLM verdict is spam, recent earlier copies in moderated chats that a single LLM sample or a cached verdict cleared are resampled in the background, once per system prompt (`resample_missed_spam`)
    - If `[llm.a_b_test]` overrides are set (`LLMConfig.a_b_test_config()`), the message is re-checked in the background with the B config and differing verdicts are reported
 3. **Channel forwarding** (`forward_to_channel`, called by `process_message` once spam checks pass): ignore rules → length heuristics → copies to channel with "See message" / "Delete this" buttons
 4. The `messages` SQLite table maps channel message IDs → original message IDs + author, enabling reply threading and self-deletion
 
-Every spam-checked message is recorded in the `spam_messages` table, with its check in `spam_checks`. LLM verdicts are cached: a message whose LLM input matches identically reuses the median of all recorded probabilities for it instead of calling the LLM. The cache key covers the system prompt, model, temperature and reasoning effort.
+Every spam-checked message is recorded in the `spam_messages` table, with its check in `spam_checks`. LLM verdicts are cached: a message whose LLM input matches identically reuses the median of all recorded LLM samples for it instead of calling the LLM. The cache key covers the system prompt, model, temperature and reasoning effort.
 
 ### Moderation modes (per chat, default `spam.mode`)
 
@@ -92,15 +94,16 @@ A background daemon thread (`_watch_and_restart`) polls `janitor.py`, `config.to
 ### SQLite schema
 
 - `messages(id, orig_id, author)` — channel msg id → source msg id + author user id
-- `spam_messages(chat_id, message_id, user_id, timestamp, system, spam, mentions, check_id)` — one row per check of a message, used for per-user moderation queries
-  - Edits add new rows (but may reuse cached verdicts)
+- `spam_messages(chat_id, message_id, user_id, timestamp, system, spam, mentions, check_id, caller_id)` — one row per primary check of a message, used for per-user moderation queries
+  - Edits and missed-spam resamples add new rows; the latest row is the message's current verdict
   - Joins are recorded as `system` rows for each joined user, with no check
+  - Rows whose `check_id` has no `spam_checks` rows are placeholders of checks in progress, filled in by the verdict so in-progress messages can be acted on
   - No primary key
 - `spam_checks(check_id, sample, chat_id, message_id, timestamp, ...)` — one row per LLM sample of a check of a message
   - If not LLM-checked, single row with `prob` NULL and the non-LLM reasoning or error in `reasoning`
   - Non-primary checks (A/B test B side) have `spam` NULL and no `spam_messages` row, so they only affect verdict caching and cached reasoning lookups
-  - `text_hash` hashes only the text and is recorded for every spam check, so searches can fall back to it when attachments differ or the verdict was not from the LLM
-  - Cached verdicts are a single sample with `reasoning` = `CACHED_REASONING`
+  - `text_hash` hashes only the text and is recorded for spam checks wherever possible, so searches can fall back to it when attachments differ or the verdict was not from the LLM
+  - Cached/reused verdicts store samples with `reasoning` = `CACHED_REASONING`
   - Reasonings are replaced with `PURGED_REASONING` after `reasoning_retention_days`
 - `chats(id, purpose, mode, delete_join_leave)` — dynamically added moderated chats and per-chat setting overrides (NULL = config default); cached in memory as `db_chats`
 - `admins(id)` — dynamically added admin user IDs

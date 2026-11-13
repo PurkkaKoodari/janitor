@@ -17,7 +17,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-from dataclasses import dataclass
 from collections.abc import Callable, Coroutine, Sequence
 from html import escape
 from typing import Any, Literal, cast, get_args
@@ -55,6 +54,7 @@ from janitorbot.db import (
     set_chat_setting,
 )
 from janitorbot.log import logger
+from janitorbot.names import fetch_chat_name
 from janitorbot.state import clear_pending
 
 
@@ -178,41 +178,6 @@ async def notify_monitor(bot: Bot, msg: Message, sender: User, html: str) -> Non
             text=f"{escape(sender.name)} {html}",
             parse_mode="HTML",
         )
-
-
-@dataclass
-class ChatName:
-    """
-    A chat's ID and its @handle or title (if known), formatted for display in replies and HTML
-    messages. The handle is preferred, as Telegram makes it clickable.
-    """
-
-    id: int
-    username: str | None
-    title: str | None
-
-    def __str__(self) -> str:
-        if self.username:
-            return f"@{self.username} ({self.id})"
-        return f"{self.title} ({self.id})" if self.title else str(self.id)
-
-    @property
-    def html(self) -> str:
-        """The chat name formatted as HTML."""
-        if self.username:
-            return f"@{escape(self.username)} (<code>{self.id}</code>)"
-        if self.title:
-            return f"<b>{escape(self.title)}</b> (<code>{self.id}</code>)"
-        return f"<code>{self.id}</code>"
-
-
-async def fetch_chat_name(bot: Bot, chat_id: int) -> ChatName:
-    """Fetch the chat's handle and title for display, falling back to just the ID on failure."""
-    try:
-        chat = await bot.get_chat(chat_id)
-    except TelegramError:
-        return ChatName(chat_id, None, None)
-    return ChatName(chat_id, chat.username, chat.title)
 
 
 def default_marker(value: object) -> str:

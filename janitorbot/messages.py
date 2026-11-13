@@ -25,11 +25,13 @@ from typing import cast
 
 import httpx
 
-from telegram import Message, MessageEntity
+from telegram import Message, MessageEntity, User
 from telegram.helpers import escape_markdown
 
 from janitorbot.config import Rule, cfg
 from janitorbot.log import logger
+from janitorbot.models import MessageSource
+from janitorbot.names import ChatName, UserName
 
 # Commands accepted in admin DMs.
 COMMANDS = frozenset({"evalpurpose", "reeval", "debug", "search"})
@@ -240,6 +242,22 @@ def extract_mentions(msg: Message) -> list[str]:
     if preview and preview.url:
         mentions.append(str(preview.url))
     return sorted(set(mentions))
+
+
+def message_source(msg: Message) -> MessageSource:
+    """Return the metadata of the message needed to record and act on spam."""
+    sender = cast(User, msg.from_user)
+    caller = msg.guest_bot_caller_user
+    return MessageSource(
+        chat_id=msg.chat.id,
+        message_id=msg.message_id,
+        timestamp=int(msg.date.timestamp()),
+        sender_id=sender.id,
+        caller_id=caller and caller.id,
+        mentions=extract_mentions(msg),
+        chat_name=ChatName.from_chat(msg.chat),
+        sender_name=UserName.from_user(sender),
+    )
 
 
 class _OGDescriptionParser(HTMLParser):

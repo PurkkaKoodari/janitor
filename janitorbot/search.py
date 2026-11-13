@@ -22,9 +22,9 @@ from typing import cast
 
 from telegram import Bot, Message, MessageOriginChannel, MessageOriginUser
 
-from janitorbot.commands import fetch_chat_name
 from janitorbot.config import cfg
 from janitorbot.db import (
+    CACHED_REASONING,
     RecordedCheck,
     find_checks,
     find_mirrored_checks,
@@ -32,14 +32,17 @@ from janitorbot.db import (
     text_hash,
 )
 from janitorbot.messages import ParsedMessage
+from janitorbot.names import fetch_chat_name, fetch_user_name
 from janitorbot.spam import prepare_llm_content
 
 
 async def describe_check(bot: Bot, check: RecordedCheck, nested: bool = False) -> list[str]:
     """Describe a recorded check: a header and each LLM sample with its reasoning."""
     chat = await fetch_chat_name(bot, check.chat_id)
+    sender = await fetch_user_name(bot, check.chat_id, check.user_id) if check.user_id else None
+    by = f" by {sender}" if sender else ""
     date = datetime.fromtimestamp(check.timestamp).strftime("%Y-%m-%d %H:%M:%S")
-    parts = [f"Message {check.message_id} in {chat} sent at {date}"]
+    parts = [f"Message {check.message_id} sent{by} in {chat} at {date}"]
     if not nested:
         parts[0] += ": " + (
             "unknown" if not check.primary else "spam" if check.spam else "not spam"
@@ -47,8 +50,8 @@ async def describe_check(bot: Bot, check: RecordedCheck, nested: bool = False) -
 
     if check.cached:
         original = latest_uncached_check(
-            c_hash=cast(bytes, check.content_hash),
-            sp_hash=check.system_prompt_hash,
+            c_hash=cast(bytes, check.c_hash),
+            sp_hash=check.sp_hash,
             before=check.check_id,
             primary_only=False,
         )
@@ -73,8 +76,10 @@ async def describe_check(bot: Bot, check: RecordedCheck, nested: bool = False) -
                 else f"Spam probability: {prob:.2f}"
             )
             if not reasoning:
-                reasoning = "Not available, may be purged due to age"
-            if not check.purged:
+                sample += "\nReasoning not available, may be purged due to age"
+            elif reasoning == CACHED_REASONING:
+                sample += " (reused from an earlier check)"
+            elif not check.purged:
                 sample += f"\nReasoning: {reasoning}"
             parts.append(sample)
 

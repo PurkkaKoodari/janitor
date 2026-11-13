@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
 from janitorbot.config import LLMConfig, Mode, cfg
-from janitorbot.models import Verdict
+from janitorbot.models import MessageSource, Sample, Verdict
 
 CACHED_REASONING = "cached"
 PURGED_REASONING = "purged"
@@ -56,9 +56,16 @@ cursor.execute("""
         system BOOLEAN NOT NULL,
         spam BOOLEAN NOT NULL,
         mentions TEXT,
-        check_id INTEGER
+        check_id INTEGER,
+        caller_id BIGINT
     )
     """)
+if (
+    not _migrate_spam_messages
+    and _spam_messages_columns
+    and "caller_id" not in _spam_messages_columns
+):
+    cursor.execute("ALTER TABLE spam_messages ADD COLUMN caller_id BIGINT")
 cursor.execute("""
     CREATE TABLE IF NOT EXISTS spam_checks (
         check_id INTEGER NOT NULL,
@@ -99,7 +106,15 @@ if _migrate_spam_messages:
             _check_id += 1
             _messages.append((*_message, _check_id))
             _checks.append((_check_id, 0, *_check, _prob, _reasoning, *_hashes))
-    cursor.executemany("INSERT INTO spam_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", _messages)
+    cursor.executemany(
+        """
+        INSERT INTO spam_messages (
+            chat_id, message_id, user_id, timestamp, system, spam, mentions, check_id
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        _messages,
+    )
     cursor.executemany("INSERT INTO spam_checks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", _checks)
     # Also drops the old indexes, which keep their names when renamed.
     cursor.execute("DROP TABLE spam_messages_old")
@@ -116,6 +131,11 @@ cursor.execute("""
 cursor.execute("""
     CREATE INDEX IF NOT EXISTS spam_messages_timestamp
     ON spam_messages (timestamp)
+    """)
+cursor.execute("""
+    CREATE INDEX IF NOT EXISTS spam_messages_check
+    ON spam_messages (check_id)
+    WHERE check_id IS NOT NULL
     """)
 cursor.execute("""
     CREATE INDEX IF NOT EXISTS spam_checks_hashes
@@ -277,19 +297,32 @@ def text_hash(text: str) -> bytes:
     return content_hash(text.strip())
 
 
+def _next_check_id() -> int:
+    """Return a new check ID, also skipping IDs reserved by placeholders."""
+    cursor.execute("""
+        SELECT MAX(
+            (SELECT COALESCE(MAX(check_id), 0) FROM spam_checks),
+            (SELECT COALESCE(MAX(check_id), 0) FROM spam_messages WHERE check_id IS NOT NULL)
+        ) + 1
+        """)
+    return cursor.fetchone()[0]
+
+
 def _insert_check(
-    chat_id: int,
-    message_id: int,
-    timestamp: int,
+    source: MessageSource,
     spam: bool | None,
     samples: Sequence[tuple[float | None, str | None]],
     sp_hash: bytes | None,
     c_hash: bytes | None,
     t_hash: bytes | None,
+    check_id: int | None = None,
 ) -> int:
-    """Store a check with its samples (each a spam probability and reasoning); return its ID."""
-    cursor.execute("SELECT COALESCE(MAX(check_id), 0) + 1 FROM spam_checks")
-    (check_id,) = cursor.fetchone()
+    """
+    Store a check of the message with its samples (each a spam probability and reasoning) under
+    the given or a new check ID; return its ID.
+    """
+    if check_id is None:
+        check_id = _next_check_id()
     cursor.executemany(
         """
         INSERT INTO spam_checks (
@@ -302,9 +335,9 @@ def _insert_check(
             [
                 check_id,
                 index,
-                chat_id,
-                message_id,
-                timestamp,
+                source.chat_id,
+                source.message_id,
+                source.timestamp,
                 spam,
                 prob,
                 reasoning,
@@ -319,91 +352,128 @@ def _insert_check(
 
 
 def _insert_spam_message(
-    chat_id: int,
-    message_id: int,
-    user_id: int,
-    timestamp: int,
-    system: bool,
-    spam: bool,
-    mentions: Sequence[str],
-    check_id: int | None,
+    source: MessageSource, system: bool, spam: bool, check_id: int | None
 ) -> None:
-    """Store a spam_messages row."""
+    """Store a spam_messages row for the message."""
     cursor.execute(
         """
         INSERT INTO spam_messages (
-            chat_id, message_id, user_id, timestamp, system, spam, mentions, check_id
+            chat_id, message_id, user_id, timestamp, system, spam, mentions, check_id,
+            caller_id
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
-            chat_id,
-            message_id,
-            user_id,
-            timestamp,
+            source.chat_id,
+            source.message_id,
+            source.sender_id,
+            source.timestamp,
             system,
             spam,
-            " ".join(mentions) or None,
+            " ".join(source.mentions) or None,
             check_id,
+            source.caller_id,
         ],
     )
 
 
+def reserve_check(source: MessageSource) -> int:
+    """
+    Store a non-spam placeholder spam_messages row, without its check, for a message whose check
+    is in progress, so that the message can be acted on before the check completes. Return the
+    reserved check ID, which record_message_check fills in with the verdict, keeping any checks
+    recorded meanwhile later.
+    """
+    check_id = _next_check_id()
+    _insert_spam_message(source, system=False, spam=False, check_id=check_id)
+    db.commit()
+    return check_id
+
+
+def _is_pending(check_id: int) -> bool:
+    """Return whether the check ID is reserved by a placeholder not yet filled in."""
+    cursor.execute(
+        """
+        SELECT 1 FROM spam_messages
+        WHERE check_id = ? AND NOT EXISTS (SELECT 1 FROM spam_checks WHERE check_id = ?)
+        """,
+        [check_id, check_id],
+    )
+    return cursor.fetchone() is not None
+
+
 def record_message_check(
-    chat_id: int,
-    message_id: int,
-    user_id: int,
-    timestamp: int,
-    mentions: Sequence[str],
+    source: MessageSource,
     verdict: Verdict,
-    t_hash: bytes,
-    sp_hash: bytes | None = None,
-    c_hash: bytes | None = None,
-    primary: bool = True,
-) -> None:
+    t_hash: bytes | None,
+    sp_hash: bytes | None,
+    c_hash: bytes | None,
+    primary: bool,
+    keep_samples: bool = False,
+) -> bool:
     """
     Store a spam check of a message, with either the LLM samples of the verdict or its non-LLM
-    reasoning. Edits add new rows.
+    reasoning. Reused samples are stored with only their probability, or only the median if the
+    whole verdict is cached and not keep_samples. Edits add new rows.
+
+    A primary check fills in the source's reserved placeholder check, if any and still pending.
 
     Non-primary checks (such as A/B tests) are stored without a verdict or spam_messages row, so
     they only affect verdict caching and cached reasoning lookups.
+
+    Return whether any other verdict of the message was spam, i.e. it was already acted on.
     """
-    samples = verdict.samples_to_store or [(None, verdict.reasoning)]
+    reserved = source.check_id
+    fill = primary and reserved is not None and _is_pending(reserved)
+    was_spam = False
+    if primary:
+        cursor.execute(
+            """
+            SELECT 1 FROM spam_messages
+            WHERE user_id = ? AND chat_id = ? AND message_id = ? AND NOT system AND spam
+            AND check_id IS NOT ?
+            LIMIT 1
+            """,
+            [source.sender_id, source.chat_id, source.message_id, reserved if fill else None],
+        )
+        was_spam = cursor.fetchone() is not None
+    if verdict.cached and not keep_samples:
+        # Only record the reused median, not the reasoning or the individual samples.
+        samples = [(verdict.prob, CACHED_REASONING)]
+    elif verdict.samples:
+        # Record reused samples without their reasoning, which is in their own check.
+        samples = [
+            (sample.prob, sample.reasoning if sample.fresh else CACHED_REASONING)
+            for sample in verdict.samples
+        ]
+    else:
+        samples = [(None, verdict.reasoning)]
     check_id = _insert_check(
-        chat_id=chat_id,
-        message_id=message_id,
-        timestamp=timestamp,
+        source,
         spam=verdict.spam if primary else None,
         samples=samples,
         sp_hash=sp_hash,
         c_hash=c_hash,
         t_hash=t_hash,
+        check_id=reserved if fill else None,
     )
-    if primary:
-        _insert_spam_message(
-            chat_id=chat_id,
-            message_id=message_id,
-            user_id=user_id,
-            timestamp=timestamp,
-            system=False,
-            spam=verdict.spam,
-            mentions=mentions,
-            check_id=check_id,
+    if fill:
+        cursor.execute(
+            "UPDATE spam_messages SET spam = ? WHERE check_id = ?", [verdict.spam, check_id]
         )
+    elif primary:
+        _insert_spam_message(source, system=False, spam=verdict.spam, check_id=check_id)
     db.commit()
+    return was_spam
 
 
 def record_join(chat_id: int, message_id: int, timestamp: int, user_ids: Iterable[int]) -> None:
     """Store a join message as a system message, with no check, from each joined user."""
     for user_id in user_ids:
         _insert_spam_message(
-            chat_id=chat_id,
-            message_id=message_id,
-            user_id=user_id,
-            timestamp=timestamp,
+            MessageSource(chat_id, message_id, timestamp, sender_id=user_id),
             system=True,
             spam=False,
-            mentions=[],
             check_id=None,
         )
     db.commit()
@@ -411,29 +481,23 @@ def record_join(chat_id: int, message_id: int, timestamp: int, user_ids: Iterabl
 
 def cached_verdict(sp_hash: bytes, c_hash: bytes, threshold: float) -> Verdict | None:
     """
-    Return the median of all recorded LLM spam probabilities for the same LLM user message and
-    system prompt, including non-primary checks, as a cached verdict.
+    Return the median of all recorded LLM samples (excluding earlier cached verdicts, which only
+    repeat a median) for the same LLM user message and system prompt, including non-primary
+    checks, as a cached verdict.
     """
     cursor.execute(
-        """
-        SELECT prob FROM spam_checks
+        f"""
+        SELECT prob, reasoning FROM spam_checks
         WHERE content_hash = ? AND system_prompt_hash = ? AND prob IS NOT NULL
-        ORDER BY prob
+        AND reasoning IS NOT '{CACHED_REASONING}'
         """,
         [c_hash, sp_hash],
     )
-    sample_probs = [row[0] for row in cursor.fetchall()]
-    if not sample_probs:
+    samples = [Sample(prob, reasoning or "", fresh=False) for prob, reasoning in cursor.fetchall()]
+    if not samples:
         return None
-    prob = sample_probs[(len(sample_probs) - 1) // 2]
-    return Verdict(
-        cached=True,
-        prob=prob,
-        spam=prob >= threshold,
-        reasoning="Cached LLM verdict from previous message",
-        sample_probs=sample_probs,
-        # Only record the reused median, not the reasoning or the individual samples.
-        samples_to_store=[(prob, CACHED_REASONING)],
+    return Verdict.from_samples(
+        samples, threshold, reasoning="Cached LLM verdict from previous message"
     )
 
 
@@ -441,7 +505,7 @@ def cached_verdict(sp_hash: bytes, c_hash: bytes, threshold: float) -> Verdict |
 class RecordedCheck:
     """
     A single recorded spam check of a message, with its LLM samples, or the non-LLM reasoning if
-    there are none. Non-primary checks have no verdict.
+    there are none. Non-primary checks have no verdict, sender, caller or mentions.
     """
 
     check_id: int
@@ -449,8 +513,12 @@ class RecordedCheck:
     message_id: int
     timestamp: int
     spam: bool | None
-    system_prompt_hash: bytes | None
-    content_hash: bytes | None
+    sp_hash: bytes | None
+    c_hash: bytes | None
+    t_hash: bytes | None
+    user_id: int | None
+    mentions: list[str]
+    caller_id: int | None
     llm_samples: list[tuple[float, str | None]]
     reasoning: str | None = None
 
@@ -460,14 +528,37 @@ class RecordedCheck:
         return self.spam is not None
 
     @property
+    def source(self) -> MessageSource:
+        """The source of the checked message. Only valid for primary checks, which have a sender."""
+        if self.user_id is None:
+            raise ValueError("Non-primary checks have no sender")
+        return MessageSource(
+            chat_id=self.chat_id,
+            message_id=self.message_id,
+            timestamp=self.timestamp,
+            sender_id=self.user_id,
+            caller_id=self.caller_id,
+            mentions=self.mentions,
+        )
+
+    @property
     def cached(self) -> bool:
-        """Whether the verdict was reused from earlier checks."""
+        """Whether the whole verdict was reused from earlier checks."""
         return len(self.llm_samples) == 1 and self.llm_samples[0][1] == CACHED_REASONING
+
+    def to_verdict(self, threshold: float) -> Verdict:
+        """Return the verdict of the check's LLM samples. Raises if there are none."""
+        if not self.llm_samples:
+            raise ValueError("No LLM samples available")
+        return Verdict.from_samples(
+            (Sample(prob, reasoning or "", fresh=False) for prob, reasoning in self.llm_samples),
+            threshold,
+        )
 
     @property
     def purged(self) -> bool:
         """Whether the reasoning was purged due to age."""
-        return len(self.llm_samples) > 0 and self.llm_samples[0][1] == PURGED_REASONING
+        return any(reasoning == PURGED_REASONING for _, reasoning in self.llm_samples)
 
 
 class _CheckRow(NamedTuple):
@@ -482,19 +573,29 @@ class _CheckRow(NamedTuple):
     spam: int | None
     system_prompt_hash: bytes | None
     content_hash: bytes | None
+    text_hash: bytes | None
+    user_id: int | None
+    mentions: str | None
+    caller_id: int | None
     prob: float | None
     reasoning: str | None
 
 
-def _select_checks(conditions: str, *, join_messages: bool = False) -> str:
+_MESSAGE_FIELDS = {"user_id", "mentions", "caller_id"}
+
+
+def _select_checks(conditions: str) -> str:
     """
     Return a query selecting the rows of the matching checks (as c) in order, for _group_checks.
-    If join_messages, the conditions can also filter on the spam_messages row (as m) referencing
-    each check, which excludes non-primary checks.
+    The conditions can also filter on the spam_messages row (as m) referencing each check, which
+    excludes non-primary checks.
     """
-    join = "JOIN spam_messages m ON m.check_id = c.check_id" if join_messages else ""
+    columns = ", ".join(
+        f"{"m" if field in _MESSAGE_FIELDS else "c"}.{field}" for field in _CheckRow._fields
+    )
     return f"""
-        SELECT {", ".join(f"c.{field}" for field in _CheckRow._fields)} FROM spam_checks c {join}
+        SELECT {columns} FROM spam_checks c
+        LEFT JOIN spam_messages m ON m.check_id = c.check_id
         WHERE {conditions}
         ORDER BY c.check_id, c.sample
         """
@@ -514,6 +615,10 @@ def _group_checks(rows: Iterable[_CheckRow]) -> list[RecordedCheck]:
                     None if row.spam is None else bool(row.spam),
                     row.system_prompt_hash,
                     row.content_hash,
+                    row.text_hash,
+                    row.user_id,
+                    (row.mentions or "").split(),
+                    row.caller_id,
                     [],
                 )
             )
@@ -541,7 +646,7 @@ def find_checks(
         hash_column = "text_hash" if text_only else "content_hash"
         conditions.append(f"c.{hash_column} = ?")
         params.append(c_hash)
-    cursor.execute(_select_checks(" AND ".join(conditions), join_messages=True), params)
+    cursor.execute(_select_checks(" AND ".join(conditions)), params)
     return _group_checks(map(_CheckRow._make, cursor))
 
 
@@ -555,10 +660,7 @@ def find_mirrored_checks(channel_msg_id: int) -> list[RecordedCheck]:
     # The messages table has no chat ID, so match on the sender in any source chat.
     placeholders = ", ".join("?" * len(cfg.channel_forwarding.source))
     cursor.execute(
-        _select_checks(
-            f"c.message_id = ? AND m.user_id = ? AND c.chat_id IN ({placeholders})",
-            join_messages=True,
-        ),
+        _select_checks(f"c.message_id = ? AND m.user_id = ? AND c.chat_id IN ({placeholders})"),
         [orig_id, author, *cfg.channel_forwarding.source],
     )
     return _group_checks(map(_CheckRow._make, cursor))
@@ -602,16 +704,64 @@ def latest_uncached_check(
     return _group_checks(map(_CheckRow._make, cursor))[0]
 
 
+def missed_spam_candidates(c_hash: bytes, since: int, min_samples: int) -> list[RecordedCheck]:
+    """
+    Return the primary checks of messages sent since the timestamp with the LLM user message hash,
+    which got a non-spam LLM verdict from fewer than min_samples samples and are their message's
+    latest check (so messages edited since or already resampled are excluded).
+
+    A cached verdict stores only the median, so its sample count is estimated as the uncached
+    samples of its LLM input recorded before it. Samples of messages sent within a minute before
+    are not counted, as they may have been in progress, so the estimate errs towards resampling.
+    """
+    cursor.execute(
+        _select_checks(f"""
+            c.check_id IN (
+                SELECT c.check_id FROM spam_checks c
+                JOIN spam_messages m ON m.check_id = c.check_id
+                WHERE c.content_hash = ? AND c.timestamp >= ? AND NOT c.spam
+                AND c.prob IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM spam_messages l
+                    WHERE l.user_id = m.user_id AND l.chat_id = m.chat_id
+                    AND l.message_id = m.message_id AND l.check_id > c.check_id
+                )
+                GROUP BY c.check_id
+                HAVING CASE
+                    WHEN COUNT(*) = 1 AND MAX(c.reasoning) IS '{CACHED_REASONING}' THEN (
+                        SELECT COUNT(*) FROM spam_checks s
+                        WHERE s.content_hash = c.content_hash
+                        AND s.system_prompt_hash = c.system_prompt_hash
+                        AND s.prob IS NOT NULL AND s.reasoning IS NOT '{CACHED_REASONING}'
+                        AND s.check_id < c.check_id AND s.timestamp <= c.timestamp - 60
+                    )
+                    ELSE COUNT(*)
+                END < ?
+            )
+            """),
+        [c_hash, since, min_samples],
+    )
+    return _group_checks(map(_CheckRow._make, cursor))
+
+
+# Excludes placeholder rows of checks in progress, whose spam = 0 is not a verdict yet.
+_NOT_PENDING = """
+    (spam_messages.check_id IS NULL
+    OR EXISTS (SELECT 1 FROM spam_checks c WHERE c.check_id = spam_messages.check_id))
+"""
+
+
 def is_established_user(user_id: int) -> bool:
     """
     Return whether the user has a recorded message older than ``min_days`` and at least
-    ``min_nonspam_messages`` recorded messages not deemed spam, across all known chats.
+    ``min_nonspam_messages`` recorded messages not deemed spam, across all known chats. Messages
+    whose only check is in progress are not counted.
     """
     cursor.execute(
-        """
+        f"""
         SELECT MIN(first), COALESCE(SUM(NOT spam), 0) FROM (
             SELECT MIN(timestamp) AS first, MAX(spam) AS spam FROM spam_messages
-            WHERE user_id = ?
+            WHERE user_id = ? AND {_NOT_PENDING}
             GROUP BY chat_id, message_id
         )
         """,
@@ -630,17 +780,18 @@ def is_new_user(chat_id: int, user_id: int) -> bool:
     """
     Return whether the user's first recorded join to the chat is at most ``max_days`` old, and
     they have sent at most ``max_nonspam_messages`` non-system messages not deemed spam in the
-    chat. Users never seen joining are not new.
+    chat. Users never seen joining are not new. Messages whose only check is in progress are not
+    counted.
     """
     cursor.execute(
-        """
+        f"""
         SELECT MIN(joined), COALESCE(SUM(NOT spam AND NOT system), 0) FROM (
             SELECT
                 MIN(CASE WHEN system THEN timestamp END) AS joined,
                 MAX(spam) AS spam,
                 MAX(system) AS system
             FROM spam_messages
-            WHERE user_id = ? AND chat_id = ?
+            WHERE user_id = ? AND chat_id = ? AND {_NOT_PENDING}
             GROUP BY message_id
         )
         """,
@@ -693,20 +844,37 @@ def delete_mirror_records(ids: list[int]) -> None:
     db.commit()
 
 
-def mentioning_message_ids(chat_id: int, user_id: int, mention: str) -> list[int]:
+def mentioning_messages(
+    chat_id: int, user_id: int, mention: str, since: int
+) -> list[MessageSource]:
     """
-    Return the IDs of the recorded non-system messages of the user in the chat that mention the
-    given lowercase username.
+    Return the recorded non-system messages of the user in the chat sent since the timestamp that
+    mention the given lowercase username, including messages whose check is in progress.
     """
     cursor.execute(
         """
-        SELECT DISTINCT message_id FROM spam_messages
-        WHERE user_id = ? AND chat_id = ? AND NOT system
+        SELECT chat_id, message_id, timestamp, user_id, mentions, caller_id FROM spam_messages m
+        WHERE user_id = ? AND chat_id = ? AND timestamp >= ? AND NOT system
         AND instr(' ' || mentions || ' ', ?) > 0
+        AND NOT EXISTS (
+            SELECT 1 FROM spam_messages l
+            WHERE l.user_id = m.user_id AND l.chat_id = m.chat_id
+            AND l.message_id = m.message_id AND l.check_id > m.check_id
+        )
         """,
-        [user_id, chat_id, f" {mention} "],
+        [user_id, chat_id, since, f" {mention} "],
     )
-    return [row[0] for row in cursor.fetchall()]
+    return [
+        MessageSource(
+            chat_id=chat_id,
+            message_id=message_id,
+            timestamp=timestamp,
+            sender_id=user_id,
+            caller_id=caller_id,
+            mentions=(mentions or "").split(),
+        )
+        for chat_id, message_id, timestamp, user_id, mentions, caller_id in cursor.fetchall()
+    ]
 
 
 def purge_old_reasonings() -> None:

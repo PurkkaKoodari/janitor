@@ -114,6 +114,7 @@ class LLMConfig(StrictModel):
     threshold: float
     multisample_threshold: float = 0.25
     multisample_count: int = 0
+    missed_resample_days: float = 0
     report_provider_issues: bool = True
     report_no_reasoning: bool = True
     outlier_threshold: float = 0.2
