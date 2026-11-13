@@ -53,26 +53,42 @@ def make_keyboard(msg: Message) -> InlineKeyboardMarkup:
     )
 
 
-async def bulk_delete(bot: Bot, chat_id: int, message_ids: list[int], what: str) -> None:
-    """Delete the given messages in the chat, ignoring messages that no longer exist."""
+async def bulk_delete(bot: Bot, chat_id: int, message_ids: list[int], what: str) -> bool:
+    """Delete the given messages in the chat, ignoring messages that no longer exist.
+
+    Returns whether all deletion requests succeeded.
+    """
     if not message_ids:
-        return
+        return True
     logger.info("Deleting %d %s", len(message_ids), what)
+    success = True
     for start in range(0, len(message_ids), 100):
         try:
-            await bot.delete_messages(chat_id=chat_id, message_ids=message_ids[start : start + 100])
+            if not await bot.delete_messages(
+                chat_id=chat_id, message_ids=message_ids[start : start + 100]
+            ):
+                logger.warning("Failed to delete %s", what)
+                success = False
         except TelegramError:
             logger.warning("Failed to delete %s", what, exc_info=True)
+            success = False
+    return success
 
 
-async def delete_from_channel(bot: Bot, msg_ids: list[int]) -> None:
-    """Delete the given forwarded messages from the channel and the DB."""
+async def delete_from_channel(bot: Bot, msg_ids: list[int]) -> bool:
+    """Delete the given forwarded messages from the channel and the DB.
+
+    The DB records are kept if the deletion fails, so it can be retried. Returns whether the
+    deletion succeeded.
+    """
     if not msg_ids:
-        return
-    await bulk_delete(
+        return True
+    success = await bulk_delete(
         bot, cfg.channel_forwarding.channel, msg_ids, "mirrored message(s) in channel"
     )
-    delete_mirror_records(msg_ids)
+    if success:
+        delete_mirror_records(msg_ids)
+    return success
 
 
 async def delete_mirrors(bot: Bot, chat_id: int, message_ids: list[int]) -> None:

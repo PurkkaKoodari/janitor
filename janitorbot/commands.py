@@ -507,7 +507,9 @@ async def handle_callback_query(update: Update, context: Context):
                     )
                     return
 
-        await delete_from_channel(context.bot, [msg_id])
-        await qry.answer(text="Deleted!")
+        if await delete_from_channel(context.bot, [msg_id]):
+            await qry.answer(text="Deleted!")
+        else:
+            await qry.answer(text="Failed to delete - the message may be too old", show_alert=True)
     except Exception:
         logger.error("Error handling callback query", exc_info=True)
