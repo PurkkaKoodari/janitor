@@ -220,7 +220,7 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
             cfg.spam.channel_forwarded_cyrillic_and_links
             and parsed.text
             and re.search(cfg.spam.suspicious_link_regex, parsed.text)
-            and re.search(CYRILLIC_WORD_REGEX, parsed.text, re.I)
+            and CYRILLIC_WORD_REGEX.search(parsed.text)
         ):
             await attempt_delete_ban(
                 bot,
