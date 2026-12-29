@@ -94,7 +94,7 @@ Every spam-checked message, its checks, their LLM samples and the resulting dele
 
 ### Auto-restart
 
-A background daemon thread (`_watch_and_restart`) polls `janitor.py`, `config.toml`, and all `janitorbot/*.py` package files every second and calls `os.execv` to restart when any of them changes.
+A background daemon thread (`_watch_and_restart`) polls `janitor.py`, `config.toml`, and all `janitorbot/*.py` package files every second and calls `os.execv` to restart when any of them changes. If the new config fails to load, it notifies the superadmin (even in `quiet` mode) and keeps the old process running until the next change.
 
 ### Database
 

@@ -17,10 +17,13 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import asyncio, glob, os, sys, threading, time
+import asyncio, glob, importlib.util, os, sys, threading, time
 from html import escape
+from importlib.abc import Loader
+from importlib.machinery import ModuleSpec
 from typing import Any, cast
 
+from pydantic import ValidationError
 from telegram import Bot, Message, Update, User
 from telegram.ext import (
     Application,
@@ -250,29 +253,80 @@ async def purge_old_reasonings_loop() -> None:
 
 
 async def post_init(app: Application[Bot, Any, Any, Any, Any, Any]) -> None:
+    # Started here, as the watcher needs the initialized bot and the running event loop.
+    threading.Thread(
+        target=_watch_and_restart, args=(app.bot, asyncio.get_running_loop()), daemon=True
+    ).start()
     for user_id in effective_admins():
         await set_admin_commands(app.bot, user_id)
     app.create_task(purge_old_reasonings_loop())
 
 
-def _watch_and_restart():
+def _new_config_error() -> str | None:
+    """
+    Load the current config.toml with a fresh import of the config module, leaving the running
+    config untouched. Returns a description of the problem, or None if the config is valid.
+    """
+    try:
+        # The module is not added to sys.modules, so the rest of the bot keeps using the old one.
+        spec = cast(ModuleSpec, importlib.util.find_spec("janitorbot.config"))
+        cast(Loader, spec.loader).exec_module(importlib.util.module_from_spec(spec))
+    except ValidationError as e:
+        # The default message contains input values, which may include the bot token or API key.
+        return "\n".join(
+            f"{".".join(map(str, error["loc"]))}: {error["msg"]}"
+            for error in e.errors(include_input=False)
+        )
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    return None
+
+
+def _watch_and_restart(bot: Bot, loop: asyncio.AbstractEventLoop) -> None:
+    """
+    Restart the bot when its files change, as long as the new config can be loaded. Runs in its own
+    thread, using the bot on the given event loop to report config errors to the super admin.
+    """
     # Watch the launcher, the config, and every package module so any code change restarts the bot.
     watched = ["janitor.py", "config.toml"] + glob.glob("janitorbot/*.py")
     mtimes = {f: os.path.getmtime(f) for f in watched}
     while True:
         time.sleep(1)
+        changed: list[str] = []
         for f in watched:
             try:
                 mtime = os.path.getmtime(f)
             except OSError:
                 continue
             if mtime != mtimes[f]:
-                logger.info("File %s changed, restarting...", f)
-                os.execv(sys.executable, [sys.executable] + sys.argv)
+                mtimes[f] = mtime
+                changed.append(f)
+        if not changed:
+            continue
+
+        if (error := _new_config_error()) is None:
+            logger.info("Files changed, restarting: %s", ", ".join(changed))
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+
+        if set(changed) - {"config.toml"}:
+            reason = f"Code files were updated, but the current config.toml failed to load with the new code"
+        else:
+            reason = "Failed to load the changed config.toml"
+        logger.error("%s, not restarting: %s", reason, error)
+        try:
+            # Sent even in quiet mode, as the bot keeps running with outdated config or code.
+            asyncio.run_coroutine_threadsafe(
+                bot.send_message(
+                    chat_id=cfg.admins[0],
+                    text=f"{reason}. Not restarting.\n\n{error}"[:4095],
+                ),
+                loop,
+            ).result(timeout=60)
+        except Exception:
+            logger.error("Failed to notify the super admin of the config error", exc_info=True)
 
 
 def main():
-    threading.Thread(target=_watch_and_restart, daemon=True).start()
     app = (
         Application.builder()
         .token(cfg.bot_token)
