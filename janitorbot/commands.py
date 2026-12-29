@@ -39,17 +39,18 @@ from telegram.ext import CallbackContext, ExtBot, filters
 from janitorbot.channel import delete_from_channel
 from janitorbot.config import Mode, cfg
 from janitorbot.db import (
+    add_admin,
     add_chat,
     chat_deletes_join_leave,
     chat_mode,
     chat_purpose,
     chat_settings,
-    cursor,
-    db,
     db_admins,
     db_chats,
     effective_admins,
     effective_moderated_chats,
+    find_mirror,
+    remove_admin,
     remove_chat,
     set_chat_setting,
 )
@@ -365,9 +366,7 @@ async def handle_admin(msg: Message, sender: User, args: list[str], bot: Bot) ->
     user_id = parse_user_id(args[0])
     if user_id in cfg.admins:
         raise CommandError(f"User {user_id} is already a static admin.")
-    cursor.execute("INSERT OR IGNORE INTO admins (id) VALUES (?)", [user_id])
-    db.commit()
-    db_admins.add(user_id)
+    add_admin(user_id)
     await set_admin_commands(bot, user_id)
     await msg.reply_text(f"User {user_id} added as admin.")
 
@@ -383,9 +382,7 @@ async def handle_unadmin(msg: Message, sender: User, args: list[str], bot: Bot) 
         )
     if user_id not in db_admins:
         raise CommandError(f"User {user_id} is not in the admins database.")
-    cursor.execute("DELETE FROM admins WHERE id = ?", [user_id])
-    db.commit()
-    db_admins.discard(user_id)
+    remove_admin(user_id)
     try:
         await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=user_id))
     except TelegramError:
@@ -481,23 +478,22 @@ async def handle_callback_query(update: Update, context: Context):
             await qry.answer(text="Message not found, maybe it's too old?")
             return
 
+        channel_id = qry.message.chat.id
         msg_id = qry.message.message_id
 
         if qry.from_user.id not in effective_admins():
             # If the user is not an admin, check if they are the author of the message.
-            cursor.execute("SELECT author FROM messages WHERE id = ?", [msg_id])
-            row = cursor.fetchone()
-            author = row[0] if row else None
+            mirror = find_mirror(channel_id, msg_id)
 
-            if qry.from_user.id != author:
+            if mirror is None or qry.from_user.id != mirror.sender_id:
                 # If not, check if they are an admin of the source chat.
                 member = None
                 try:
-                    member = await context.bot.get_chat_member(
-                        chat_id=cfg.channel_forwarding.source[0],  # TODO: multiple sources?
-                        user_id=qry.from_user.id,
-                    )
-                except (TelegramError, IndexError):
+                    if mirror is not None and mirror.chat_id is not None:
+                        member = await context.bot.get_chat_member(
+                            chat_id=mirror.chat_id, user_id=qry.from_user.id
+                        )
+                except TelegramError:
                     member = None
                 if (not member) or member.status not in ("creator", "administrator"):
                     # If not, they have no business deleting this message.
@@ -507,7 +503,7 @@ async def handle_callback_query(update: Update, context: Context):
                     )
                     return
 
-        if await delete_from_channel(context.bot, [msg_id]):
+        if await delete_from_channel(context.bot, channel_id, [msg_id]):
             await qry.answer(text="Deleted!")
         else:
             await qry.answer(text="Failed to delete - the message may be too old", show_alert=True)

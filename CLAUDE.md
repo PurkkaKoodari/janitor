@@ -18,11 +18,14 @@ uv run python janitor.py
 # (The agent should NEVER run this due to cost)
 uv run python stress_test.py "<chat_purpose>" messages.json > results.csv
 
+# Run tests
+uv run pytest
+
 # Format code
 uv run black .
 ```
 
-No test suite exists. `config.toml` must exist (copy from `config.example.toml`) — it is gitignored.
+`config.toml` must exist to run the bot (copy from `config.example.toml`) — it is gitignored. Tests use their own config and an in-memory database (`tests/conftest.py`).
 
 ## Code style
 
@@ -30,7 +33,8 @@ No test suite exists. `config.toml` must exist (copy from `config.example.toml`)
 - Add docstrings for all new functions and classes, update existing ones. Humans may decide to omit docstrings.
 - Use f-strings for formatting.
 - Black, line length 100, target Python 3.13.
-- Always run Black after finalizing code changes.
+- Always run Black and the tests after finalizing code changes.
+- Database and migration changes need tests in `tests/`.
 
 ## Architecture
 
@@ -40,7 +44,8 @@ The bot logic lives in the `janitorbot/` package, split into focused modules. Co
 - `janitorbot/util.py` — `spawn_task` for tracked fire-and-forget background tasks
 - `janitorbot/models.py` — shared data classes, such as the `Verdict` of a spam check and the `MessageSource` (metadata for recording and acting on messages)
 - `janitorbot/config.py` — Pydantic config models and the `cfg` loaded from `config.toml`
-- `janitorbot/db.py` — SQLite connection, table setup, and the `effective_*` / `chat_purpose` / `chat_mode` helpers
+- `janitorbot/schema.py` — SQLite schema and migration from older databases
+- `janitorbot/db.py` — SQLite connection, all queries, and the `effective_*` / `chat_purpose` / `chat_mode` helpers
 - `janitorbot/llm.py` — LLM calls and OpenRouter request/response/error handling
 - `janitorbot/messages.py` — message parsing into a `ParsedMessage` and a `MessageSource`, including complex admin commands and LLM input preparation
 - `janitorbot/names.py` — `ChatName` / `UserName` display names and their fetch helpers
@@ -77,9 +82,9 @@ The bot logic lives in the `janitorbot/` package, split into focused modules. Co
    - If a fresh LLM verdict is spam, recent earlier copies in moderated chats that a single LLM sample or a cached verdict cleared are resampled in the background, once per system prompt (`resample_missed_spam`)
    - If `[llm.a_b_test]` overrides are set (`LLMConfig.a_b_test_config()`), the message is re-checked in the background with the B config and differing verdicts are reported
 3. **Channel forwarding** (`forward_to_channel`, called by `process_message` once spam checks pass): ignore rules → length heuristics → copies to channel with "See message" / "Delete this" buttons
-4. The `messages` SQLite table maps channel message IDs → original message IDs + author, enabling reply threading and self-deletion
+4. The `mirrors` table maps channel messages to their source messages, enabling reply threading and self-deletion
 
-Every spam-checked message is recorded in the `spam_messages` table, with its check in `spam_checks`. LLM verdicts are cached: a message whose LLM input matches identically reuses the median of all recorded LLM samples for it instead of calling the LLM. The cache key covers the system prompt, model, temperature and reasoning effort.
+Every spam-checked message, its checks, their LLM samples and the resulting delete/ban/report actions are recorded in the database. LLM verdicts are cached: a message whose LLM input matches identically reuses the median of all recorded LLM samples for it instead of calling the LLM. The cache key covers the system prompt, model, temperature and reasoning effort.
 
 ### Moderation modes (per chat, default `spam.mode`)
 
@@ -91,22 +96,9 @@ Every spam-checked message is recorded in the `spam_messages` table, with its ch
 
 A background daemon thread (`_watch_and_restart`) polls `janitor.py`, `config.toml`, and all `janitorbot/*.py` package files every second and calls `os.execv` to restart when any of them changes.
 
-### SQLite schema
+### Database
 
-- `messages(id, orig_id, author)` — channel msg id → source msg id + author user id
-- `spam_messages(chat_id, message_id, user_id, timestamp, system, spam, mentions, check_id, caller_id)` — one row per primary check of a message, used for per-user moderation queries
-  - Edits and missed-spam resamples add new rows; the latest row is the message's current verdict
-  - Joins are recorded as `system` rows for each joined user, with no check
-  - Rows whose `check_id` has no `spam_checks` rows are placeholders of checks in progress, filled in by the verdict so in-progress messages can be acted on
-  - No primary key
-- `spam_checks(check_id, sample, chat_id, message_id, timestamp, ...)` — one row per LLM sample of a check of a message
-  - If not LLM-checked, single row with `prob` NULL and the non-LLM reasoning or error in `reasoning`
-  - Non-primary checks (A/B test B side) have `spam` NULL and no `spam_messages` row, so they only affect verdict caching and cached reasoning lookups
-  - `text_hash` hashes only the text and is recorded for spam checks wherever possible, so searches can fall back to it when attachments differ or the verdict was not from the LLM
-  - Cached/reused verdicts store samples with `reasoning` = `CACHED_REASONING`
-  - Reasonings are replaced with `PURGED_REASONING` after `reasoning_retention_days`
-- `chats(id, purpose, mode, delete_join_leave)` — dynamically added moderated chats and per-chat setting overrides (NULL = config default); cached in memory as `db_chats`
-- `admins(id)` — dynamically added admin user IDs
+See [docs/database.md](docs/database.md) for the schema and its conventions. Record facts as they happened rather than relying on the config staying the same.
 
 ### Config structure (`config.toml`)
 

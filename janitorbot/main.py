@@ -22,7 +22,6 @@ from html import escape
 from typing import Any, cast
 
 from telegram import Bot, Message, Update, User
-from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -31,7 +30,7 @@ from telegram.ext import (
     filters,
 )
 
-from janitorbot.channel import edit_in_channel, forward_to_channel
+from janitorbot.channel import delete_message, edit_in_channel, forward_to_channel
 from janitorbot.commands import (
     AdminFilter,
     Context,
@@ -60,6 +59,7 @@ from janitorbot.db import (
 )
 from janitorbot.log import logger, message_logging
 from janitorbot.messages import OverrideError, ParsedMessage, parse_message
+from janitorbot.models import MessageSource
 from janitorbot.state import (
     PENDING_TIMEOUT_MINUTES,
     clear_pending,
@@ -167,16 +167,17 @@ async def process_message(context: Context, msg: Message):
     if msg.new_chat_members or msg.left_chat_member:
         if msg.new_chat_members:
             record_join(
-                msg.chat.id,
-                msg.message_id,
-                int(msg.date.timestamp()),
+                MessageSource(msg.chat.id, msg.message_id, int(msg.date.timestamp()), sender.id),
                 [member.id for member in msg.new_chat_members],
             )
         if msg.chat.id in effective_moderated_chats() and chat_deletes_join_leave(msg.chat.id):
-            try:
-                await msg.delete()
-            except TelegramError:
-                logger.warning("Failed to delete join/leave message", exc_info=True)
+            await delete_message(
+                context.bot,
+                msg.chat.id,
+                msg.message_id,
+                "join/leave message",
+                detail="join/leave message",
+            )
         return
 
     # Parse the message and handle commands in admin DMs.

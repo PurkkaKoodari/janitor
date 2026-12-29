@@ -17,16 +17,60 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import asyncio
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
-from typing import TypedDict
+from dataclasses import dataclass, field
+from typing import Literal, TypedDict
 
+from openrouter.operations import GetGenerationData
 from telegram import ReplyParameters
 
 from janitorbot.names import ChatName, UserName
 
+type Method = Literal[
+    "llm",
+    "cached",
+    "regex",
+    "forwarded_story",
+    "channel_keyboard",
+    "channel_cyrillic",
+    "short",
+    "guest_call",
+    "unknown",
+]
+"""How a verdict was reached. "unknown" only appears in checks migrated from old databases."""
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, eq=False)
+class SampleMeta:
+    """Metadata of an LLM call, as far as known when it completed or failed."""
+
+    latency_ms: int
+    """Time from sending the request to receiving the response or failing."""
+    generation_id: str | None = None
+    """The OpenRouter generation ID."""
+    model: str | None = None
+    """The model that served the request."""
+    provider: str | None = None
+    """The upstream provider, if known when the call completed or failed."""
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    finish_reason: str | None = None
+    stats: "asyncio.Task[GetGenerationData | None] | None" = field(default=None, repr=False)
+    """The lookup of the generation stats, such as the provider and cost, if the call got a
+    response. It resolves to None if the stats can't be looked up."""
+
+
+@dataclass(frozen=True, eq=False)
+class FailedSample:
+    """An LLM call that failed to produce a sample, to be recorded with its check."""
+
+    error: str
+    meta: SampleMeta
+
+
+@dataclass(frozen=True, eq=False)
 class Sample:
     """A single LLM sample of a verdict."""
 
@@ -34,11 +78,11 @@ class Sample:
     """The spam probability, between 0.0 and 1.0."""
     reasoning: str
     """The LLM's reasoning."""
-    fresh: bool
-    """Whether the sample was taken for this verdict, rather than reused from recorded checks."""
+    sample_id: int | None = None
+    """The ID of the recorded sample, or None if it wasn't recorded (e.g. outside the bot)."""
 
 
-@dataclass
+@dataclass(eq=False)
 class Verdict:
     """A verdict for a user message and system prompt, with its LLM samples if any."""
 
@@ -50,14 +94,21 @@ class Verdict:
     """The spam probability of the message, between 0.0 and 1.0."""
     samples: Sequence[Sample] = ()
     """The LLM samples the verdict is the median of, sorted by probability."""
+    method: Method = "llm"
+    """How the verdict was reached. LLM verdicts whose samples were all recorded with other checks
+    are recorded as "cached" regardless."""
 
     @classmethod
     def from_samples(
-        cls, samples: Iterable[Sample], threshold: float, reasoning: str | None = None
+        cls,
+        samples: Iterable[Sample],
+        threshold: float,
+        reasoning: str | None = None,
+        method: Method = "llm",
     ) -> "Verdict":
         """
         Return the verdict of the median of the (non-empty) samples, with the median sample's
-        reasoning unless overridden.
+        reasoning unless overridden, reached by the given method.
         """
         ordered = sorted(samples, key=lambda sample: sample.prob)
         median = ordered[(len(ordered) - 1) // 2]
@@ -66,12 +117,18 @@ class Verdict:
             reasoning=median.reasoning if reasoning is None else reasoning,
             prob=median.prob,
             samples=ordered,
+            method=method,
         )
+
+    @classmethod
+    def spam_by(cls, method: Method, reasoning: str) -> "Verdict":
+        """Return a spam verdict reached without the LLM by the method, with the reasoning."""
+        return cls(spam=True, reasoning=reasoning, method=method)
 
     @property
     def cached(self) -> bool:
         """Whether the verdict was entirely reused from recorded checks."""
-        return bool(self.samples) and not any(sample.fresh for sample in self.samples)
+        return self.method == "cached"
 
     @property
     def spam_str(self) -> str:
@@ -93,7 +150,7 @@ class ReplyArguments(TypedDict):
     reply_parameters: ReplyParameters
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class MessageSource:
     """
     The message metadata needed to record and act on spam, detached from Telegram objects so that
@@ -109,8 +166,10 @@ class MessageSource:
     """The user who called the guest bot that sent the message, if any."""
     mentions: Sequence[str] = ()
     """The users and URLs mentioned in the message, as returned by `messages.extract_mentions`."""
+    edited_at: int | None = None
+    """Edit time of the message version, or None for the original version."""
     check_id: int | None = None
-    """The placeholder check reserved for recording the message's verdict, if any."""
+    """The pending check started for recording the verdict of this message version, if any."""
 
     chat_name: ChatName | None = None
     sender_name: UserName | None = None

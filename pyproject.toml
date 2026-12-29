@@ -23,4 +23,11 @@ target-version = ["py313"]
 dev = [
     "black>=26.5.1",
     "isort>=8.0.1",
+    "pytest>=9.2.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+# The anyio plugin is installed as a dependency but unused, and triggers a deprecation warning.
+addopts = "-p no:anyio"

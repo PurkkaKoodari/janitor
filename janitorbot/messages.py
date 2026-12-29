@@ -46,7 +46,7 @@ class OverrideError(Exception):
     """Invalid admin commands, replied to the sender."""
 
 
-@dataclass
+@dataclass(eq=False)
 class ParsedMessage:
     """
     A message's text and attachment description. For admin DMs, also the admin commands parsed
@@ -255,6 +255,7 @@ def message_source(msg: Message) -> MessageSource:
         sender_id=sender.id,
         caller_id=caller and caller.id,
         mentions=extract_mentions(msg),
+        edited_at=int(msg.edit_date.timestamp()) if msg.edit_date else None,
         chat_name=ChatName.from_chat(msg.chat),
         sender_name=UserName.from_user(sender),
     )

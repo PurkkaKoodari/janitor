@@ -18,15 +18,14 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from datetime import datetime
-from typing import cast
 
 from telegram import Bot, Message, MessageOriginChannel, MessageOriginUser
 
-from janitorbot.config import cfg
 from janitorbot.db import (
-    CACHED_REASONING,
     RecordedCheck,
+    checks_by_id,
     find_checks,
+    find_mirror,
     find_mirrored_checks,
     latest_uncached_check,
     text_hash,
@@ -36,52 +35,106 @@ from janitorbot.names import fetch_chat_name, fetch_user_name
 from janitorbot.spam import prepare_llm_content
 
 
+def _format_time(timestamp: int) -> str:
+    """Format a timestamp for display."""
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _describe_outcome(check: RecordedCheck) -> str:
+    """Describe the kind and result of a check."""
+    prefix = "A/B test: " if check.kind == "a_b_test" else ""
+    if check.status == "pending":
+        return f"{prefix}check in progress"
+    if check.status == "failed":
+        return f"{prefix}check failed"
+    return f"{prefix}spam" if check.spam else f"{prefix}not spam"
+
+
+def _describe_actions(check: RecordedCheck) -> list[str]:
+    """Describe the actions taken on the checked message and its sender due to the check."""
+    descriptions: list[str] = []
+    others = {"done": 0, "failed": 0}
+    for action in check.actions:
+        if action.kind == "delete" and action.message_id != check.message_id:
+            # Bulk deletions of other messages, such as those of a banned new user.
+            if action.result in others:
+                others[action.result] += 1
+            continue
+        if action.kind == "report" and action.result == "skipped":
+            continue
+        if action.result == "done":
+            if action.kind == "ban" and action.user_id == check.caller_id:
+                descriptions.append(f"Banned guest bot caller {action.user_id}")
+            else:
+                what = {
+                    "report": "Reported to monitor chat",
+                    "delete": "Deleted message",
+                    "ban": "Banned sender",
+                }[action.kind]
+                descriptions.append(what)
+            continue
+        if action.kind == "ban" and action.user_id == check.caller_id:
+            what = f"Ban of guest bot caller {action.user_id}"
+        else:
+            what = {"report": "Report to monitor chat", "delete": "Deletion", "ban": "Ban"}[
+                action.kind
+            ]
+        result = {"skipped": "skipped", "failed": "failed"}[action.result]
+        detail = f" ({action.detail})" if action.detail else ""
+        descriptions.append(f"{what}: {result}{detail}")
+    if others["done"] or others["failed"]:
+        failed = f", {others["failed"]} failed" if others["failed"] else ""
+        descriptions.append(f"Deleted {others["done"]} other messages{failed}")
+    return descriptions
+
+
 async def describe_check(bot: Bot, check: RecordedCheck, nested: bool = False) -> list[str]:
     """Describe a recorded check: a header and each LLM sample with its reasoning."""
     chat = await fetch_chat_name(bot, check.chat_id)
-    sender = await fetch_user_name(bot, check.chat_id, check.user_id) if check.user_id else None
-    by = f" by {sender}" if sender else ""
-    date = datetime.fromtimestamp(check.timestamp).strftime("%Y-%m-%d %H:%M:%S")
-    parts = [f"Message {check.message_id} sent{by} in {chat} at {date}"]
+    sender = await fetch_user_name(bot, check.chat_id, check.sender_id)
+    parts = [
+        f"Message {check.message_id} sent by {sender} in {chat} at "
+        f"{_format_time(check.sent_at)}"
+    ]
+    if check.edited_at:
+        parts[0] += f"\nEdited at {_format_time(check.edited_at)}"
+
     if not nested:
-        parts[0] += ": " + (
-            "unknown" if not check.primary else "spam" if check.spam else "not spam"
-        )
+        parts[0] += f": {_describe_outcome(check)}"
+        if check.kind == "resample":
+            parts[0] += "\nReevaluated after a similar message was flagged as spam."
+        for action in _describe_actions(check):
+            parts[0] += f"\n{action}"
 
     if check.cached:
-        original = latest_uncached_check(
-            c_hash=cast(bytes, check.c_hash),
-            sp_hash=check.sp_hash,
-            before=check.check_id,
-            primary_only=False,
-        )
-        if original and not original.cached:  # Should never be cached, but sanity check
+        originals = checks_by_id(check.origin_check_ids)
+        if not originals:
+            parts[0] += "\nCached reasoning used, original not found."
+        for original in originals:
             header, *reasoning = await describe_check(bot, original, nested=True)
             parts[0] += "\nCached reasoning used:\n" + header
             parts.extend(reasoning)
-        else:
-            parts[0] += "\nCached reasoning used, original not found."
-    else:
-        if check.purged:
-            parts[0] += "\nReasoning has been purged due to age."
-        if not check.llm_samples:
-            if check.reasoning:
-                parts[0] += f"\nReasoning: {check.reasoning}"
-            else:
-                parts[0] += "\nReasoning not available."
-        for index, (prob, reasoning) in enumerate(check.llm_samples, 1):
-            sample = (
-                f"Sample {index}/{len(check.llm_samples)}: {prob:.2f}"
-                if len(check.llm_samples) > 1
-                else f"Spam probability: {prob:.2f}"
-            )
-            if not reasoning:
-                sample += "\nReasoning not available, may be purged due to age"
-            elif reasoning == CACHED_REASONING:
-                sample += " (reused from an earlier check)"
-            elif not check.purged:
-                sample += f"\nReasoning: {reasoning}"
-            parts.append(sample)
+        return parts
+
+    label = "Error" if check.status == "failed" else "Reasoning"
+    if check.reasoning:
+        parts[0] += f"\n{label}: {check.reasoning}"
+    elif check.purged:
+        parts[0] += f"\n{label} has been purged due to age."
+    elif not check.samples:
+        parts[0] += f"\n{label} not available."
+
+    for index, sample in enumerate(check.samples, 1):
+        name = f"Sample {index}/{len(check.samples)}" if len(check.samples) > 1 else "Sample"
+        if sample.prob is None:
+            parts.append(f"{name} failed: {sample.error}")
+            continue
+        text = f"{name}: spam probability {sample.prob:.2f}"
+        if sample.origin_check_id is not None:
+            text += " (reused from an earlier check)"
+        elif sample.reasoning is not None:
+            text += f"\nReasoning: {sample.reasoning}"
+        parts.append(text)
 
     return parts
 
@@ -96,7 +149,9 @@ async def reply_checks(bot: Bot, msg: Message, checks: list[RecordedCheck]) -> N
     messages_with_useful_checks = set(
         (check.chat_id, check.message_id)
         for check in checks
-        if check.llm_samples and not check.purged and not check.cached
+        if any(sample.prob is not None for sample in check.samples)
+        and not check.purged
+        and not check.cached
     )
     replies: list[str] = []
     for check in checks:
@@ -116,7 +171,7 @@ async def search_forwarded(bot: Bot, msg: Message, parsed: ParsedMessage) -> boo
     """
     Reply to a message forwarded by an admin with the recorded checks of the original message.
 
-    Forwards from the CHANNEL are resolved to the mirrored source message. Others are matched on
+    Forwards of channel mirrors are resolved to the mirrored source message. Others are matched on
     sender, send date and content, then without content in case the message was edited. Returns
     False if nothing matched, so the message should be simulated instead.
     """
@@ -124,12 +179,9 @@ async def search_forwarded(bot: Bot, msg: Message, parsed: ParsedMessage) -> boo
     assert origin is not None
     c_hash = (await prepare_llm_content(parsed)).c_hash
 
-    if (
-        isinstance(origin, MessageOriginChannel)
-        and origin.chat.id == cfg.channel_forwarding.channel
-    ):
+    if isinstance(origin, MessageOriginChannel) and find_mirror(origin.chat.id, origin.message_id):
         # The sender and date are the channel's, so only the mirrored message or content can match.
-        checks = find_mirrored_checks(origin.message_id)
+        checks = find_mirrored_checks(origin.chat.id, origin.message_id)
     else:
         # The sender is only known for users who allow linking forwards to their account.
         user_id = origin.sender_user.id if isinstance(origin, MessageOriginUser) else None
