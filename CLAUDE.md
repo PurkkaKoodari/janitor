@@ -88,7 +88,8 @@ Every spam-checked message, its checks, their LLM samples and the resulting dele
 
 ### Moderation modes (per chat, default `spam.mode`)
 
-- `ban` — delete message and ban sender, unless the sender is an established user without recent repeated spam
+- `ban` — delete message and ban sender
+  - an established user without recent repeated spam is sent an ephemeral warning instead
 - `delete` — delete message only
 - `test` — log only, no action
 

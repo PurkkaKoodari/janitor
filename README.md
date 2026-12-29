@@ -102,7 +102,8 @@ Each setting can be shown by leaving out the value. Use `default` to go back to 
 
 - `/purpose <chat_id> [text]`: what the group is for. It completes "a chat group where …", for example `/purpose -1001234567890 people sell and give away used furniture in Helsinki`. A good purpose matters a lot: it tells the AI what's on-topic.
 - `/mode <chat_id> [ban|delete|test]`:
-  - `ban`: delete spam and ban the sender, unless they're an established member
+  - `ban`: delete spam and ban the sender
+    - established members are instead only warned with a message only they can see
   - `delete`: delete spam only
   - `test`: report suspected spam to the monitor chat and take no action
 - `/deletejoins <chat_id> [on|off]`: delete "joined" and "left" messages.

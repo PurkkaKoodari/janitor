@@ -72,6 +72,19 @@ min_nonspam_messages = 10
 ban_threshold_days = 1
 ban_threshold_messages = 3
 
+# Warning shown to established users instead of banning them, as an ephemeral message in the
+# chat that only they can see.
+# Supports Telegram's HTML formatting.
+# {user} (required) mentions the user, and {admin_name} is replaced with admin_name.
+# Set to "" to disable, and perhaps at least remove {admin_name} if you use the default of "your mom".
+warning_message = """
+⚠️ WARNING
+{user}, your message was detected as spam.
+
+Sending similar messages may cause the bot to ban you automatically.
+
+If you think this was a mistake, please contact {admin_name}."""
+
 [new_user]
 # A user is new in a chat if they have seen joining withing the last max_days and they
 # have sent at most max_nonspam_messages messages there not deemed spam.

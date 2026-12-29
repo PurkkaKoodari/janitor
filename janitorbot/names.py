@@ -25,6 +25,7 @@ from typing import Awaitable, Callable, Coroutine
 
 from telegram import Bot, Chat, ChatFullInfo, User
 from telegram.error import TelegramError
+from telegram.helpers import mention_html
 
 from janitorbot.log import logger
 
@@ -80,6 +81,13 @@ class UserName:
         if self.username:
             return f"@{self.username} ({self.id})"
         return f"{self.full_name} ({self.id})" if self.full_name else str(self.id)
+
+    @property
+    def mention_html(self) -> str:
+        """A mention of the user formatted as HTML, linking to the user if they have no handle."""
+        if self.username:
+            return f"@{escape(self.username)}"
+        return mention_html(self.id, self.full_name or str(self.id))
 
 
 # How long fetched names are reused, in seconds.

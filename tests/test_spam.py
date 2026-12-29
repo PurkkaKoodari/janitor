@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from openrouter.operations import GetGenerationData
+from pydantic import ValidationError
 from telegram import (
     Bot,
     Chat,
@@ -17,12 +18,15 @@ from telegram import (
     MessageOriginHiddenUser,
     User,
 )
+from telegram.error import BadRequest
 
 from janitorbot import db as D
 from janitorbot import spam
+from janitorbot.config import EstablishedUserConfig
 from janitorbot.llm import LLMError
 from janitorbot.messages import parse_message
 from janitorbot.models import FailedSample, MessageSource, SampleMeta
+from janitorbot.names import UserName
 
 
 def test_generation_stats_recorded_when_looked_up() -> None:
@@ -112,3 +116,78 @@ def test_forwarded_via_bot_keyboard(
         assert act.await_args.args[3].method == "via_bot_keyboard"
     else:
         act.assert_not_awaited()
+
+
+def ban_or_warn(
+    monkeypatch: pytest.MonkeyPatch, bot: AsyncMock, sender_name: UserName, spam_count: int = 1
+) -> tuple[str | None, list[tuple[str, str]]]:
+    """
+    Run ban_unless_established for an established user with the number of recent spam messages.
+    Return its result and the recorded results and details of bans.
+    """
+    monkeypatch.setattr(spam, "is_established_user", lambda user_id: True)
+    monkeypatch.setattr(spam, "recent_spam_count", lambda user_id: spam_count)
+    monkeypatch.setattr(spam.cfg, "admin_name", "Tom & Co")
+    source = MessageSource(-2, 1, 0, 5, thread_id=7, sender_name=sender_name)
+    check_id = D.start_check(source)
+    result = asyncio.run(spam.ban_unless_established(cast(Bot, bot), source, 5, check_id))
+    D.cursor.execute("SELECT result, detail FROM actions WHERE kind = 'ban'")
+    return result, D.cursor.fetchall()
+
+
+@pytest.mark.parametrize(
+    ("name", "mention"),
+    [
+        (UserName(5, "handle", "Name"), "@handle"),
+        (UserName(5, None, "A <b>"), '<a href="tg://user?id=5">A &lt;b&gt;</a>'),
+        (UserName(5, None, None), '<a href="tg://user?id=5">5</a>'),
+    ],
+)
+def test_established_user_warned(
+    monkeypatch: pytest.MonkeyPatch, name: UserName, mention: str
+) -> None:
+    monkeypatch.setattr(spam.cfg.established_user, "warning_message", "{user}: ask {admin_name}")
+    bot = AsyncMock()
+    result, actions = ban_or_warn(monkeypatch, bot, name)
+    assert result == "(established user, not banned, warned)"
+    assert actions == [("skipped", "established, warned")]
+    bot.ban_chat_member.assert_not_awaited()
+    sent = bot.send_message.await_args.kwargs
+    assert sent["chat_id"] == -2
+    assert sent["message_thread_id"] == 7
+    assert sent["text"] == f"{mention}: ask Tom &amp; Co"
+    assert sent["parse_mode"] == "HTML"
+    # The warning must never be visible to others.
+    assert sent["ephemeral_message_parameters"].receiver_user_id == 5
+
+
+def test_established_user_warning_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(spam.cfg.established_user, "warning_message", "{user}: ask {admin_name}")
+    bot = AsyncMock()
+    bot.send_message.side_effect = BadRequest("nope")
+    result, actions = ban_or_warn(monkeypatch, bot, UserName(5, "handle", None))
+    assert result == "(established user, not banned, failed to warn: nope)"
+    assert actions[0][0] == "skipped"
+    bot.ban_chat_member.assert_not_awaited()
+
+
+def test_established_user_warning_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(spam.cfg.established_user, "warning_message", "")
+    bot = AsyncMock()
+    result, _ = ban_or_warn(monkeypatch, bot, UserName(5, "handle", None))
+    assert result == "(established user, not banned)"
+    bot.send_message.assert_not_awaited()
+
+
+def test_established_user_banned_without_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = AsyncMock()
+    result, _ = ban_or_warn(monkeypatch, bot, UserName(5, "handle", None), spam_count=3)
+    assert result is None
+    bot.ban_chat_member.assert_awaited_once()
+    bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("template", ["no mention", "{{user}}", "{user} {other}", "{user} {", "{}"])
+def test_invalid_warning_message(template: str) -> None:
+    with pytest.raises(ValidationError):
+        EstablishedUserConfig(warning_message=template)

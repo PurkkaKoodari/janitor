@@ -172,6 +172,8 @@ class MessageSource:
     check_id: int | None = None
     """The pending check started for recording the verdict of this message version, if any."""
 
+    thread_id: int | None = None
+    """The forum topic of the message, or None if not in a topic or not known."""
     chat_name: ChatName | None = None
     sender_name: UserName | None = None
 

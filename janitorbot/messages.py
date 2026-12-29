@@ -285,6 +285,7 @@ def message_source(msg: Message) -> MessageSource:
         caller_id=caller and caller.id,
         mentions=extract_mentions(msg),
         edited_at=int(msg.edit_date.timestamp()) if msg.edit_date else None,
+        thread_id=msg.message_thread_id if msg.is_topic_message else None,
         chat_name=ChatName.from_chat(msg.chat),
         sender_name=UserName.from_user(sender),
     )

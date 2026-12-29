@@ -72,6 +72,24 @@ class EstablishedUserConfig(StrictModel):
     min_nonspam_messages: int = 10
     ban_threshold_days: float = 1
     ban_threshold_messages: int = 3
+    warning_message: str = ""
+
+    @field_validator("warning_message")
+    @classmethod
+    def warning_message_valid(cls, v: str) -> str:
+        """Check that the warning is empty (disabled) or a valid template mentioning the user."""
+        if not v:
+            return v
+        try:
+            formatted = v.format(user="<user>", admin_name="")
+        except (LookupError, AttributeError, ValueError) as ex:
+            raise ValueError(
+                "invalid template: only {user} and {admin_name} can be used, "
+                "and other braces must be doubled"
+            ) from ex
+        if "{user}" not in v or "<user>" not in formatted:
+            raise ValueError("must mention the user with {user}")
+        return v
 
 
 class NewUserConfig(StrictModel):

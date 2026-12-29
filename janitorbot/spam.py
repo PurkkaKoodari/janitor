@@ -20,10 +20,12 @@
 import asyncio, random, re, time
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from html import escape
 from typing import Literal
 
 from openrouter.operations import GetGenerationData
-from telegram import Bot, Message
+from telegram import Bot, EphemeralMessageParameters, Message
+from telegram.constants import ParseMode
 from telegram.error import TelegramError
 
 from janitorbot.channel import bulk_delete, delete_message, delete_mirrors
@@ -638,21 +640,56 @@ async def ban_user(bot: Bot, chat_id: int, user_id: int, check_id: int) -> None:
         )
 
 
-async def ban_unless_established(bot: Bot, chat_id: int, user_id: int, check_id: int) -> str | None:
+async def warn_established_user(bot: Bot, source: MessageSource, user_id: int) -> str:
     """
-    Ban the user from the chat unless they are an established user without recent repeated spam,
-    recording the result. Return the reason the user was not banned, or None if they were banned.
+    Warn the user, who sent or caused the spam message, with an ephemeral message in the chat that
+    only they can see, if configured. Return a description of the result.
     """
+    template = cfg.established_user.warning_message
+    if not template:
+        return ""
+    user = (
+        source.sender_name
+        if user_id == source.sender_id and source.sender_name is not None
+        else await fetch_user_name(bot, source.chat_id, user_id)
+    )
+    try:
+        await bot.send_message(
+            chat_id=source.chat_id,
+            message_thread_id=source.thread_id,
+            text=template.format(user=user.mention_html, admin_name=escape(cfg.admin_name)),
+            parse_mode=ParseMode.HTML,
+            ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=user_id),
+        )
+    except TelegramError as ex:
+        logger.warning("Failed to warn user %d in chat %d: %s", user_id, source.chat_id, ex)
+        return f", failed to warn: {ex}"
+    return ", warned"
+
+
+async def ban_unless_established(
+    bot: Bot, source: MessageSource, user_id: int, check_id: int
+) -> str | None:
+    """
+    Ban the user, who sent or caused the spam message, from the chat, recording the result.
+    Established users without recent repeated spam are warned instead. Return the reason the user
+    was not banned, or None if they were banned.
+    """
+    chat_id = source.chat_id
     if (
         is_established_user(user_id)
         and recent_spam_count(user_id) < cfg.established_user.ban_threshold_messages
     ):
-        # TODO: Once python-telegram-bot supports ephemeral messages
-        # (bot API 10.3), send one to warn the user and contact cfg.admin_name.
+        warning = await warn_established_user(bot, source, user_id)
         record_action(
-            "ban", "skipped", chat_id, user_id=user_id, check_id=check_id, detail="established"
+            "ban",
+            "skipped",
+            chat_id,
+            user_id=user_id,
+            check_id=check_id,
+            detail=f"established{warning}",
         )
-        return "(established user, not banned)"
+        return f"(established user, not banned{warning})"
     try:
         await ban_user(bot, chat_id, user_id, check_id)
     except TelegramError as ex:
@@ -754,7 +791,7 @@ async def attempt_delete_ban(
         await delete_mirrors(bot, chat_id, [source.message_id])
 
     if mode == "ban":
-        no_ban = await ban_unless_established(bot, chat_id, source.sender_id, check_id) or ""
+        no_ban = await ban_unless_established(bot, source, source.sender_id, check_id) or ""
     elif mode == "delete":
         record_skip("ban", "delete mode")
 
@@ -808,7 +845,7 @@ async def attempt_delete_ban(
         if not calls and mode == "ban":
             # No calling messages to act on, so ban the caller directly.
             caller_name = await fetch_user_name(bot, chat_id, caller_id)
-            no_ban = await ban_unless_established(bot, chat_id, caller_id, check_id)
+            no_ban = await ban_unless_established(bot, source, caller_id, check_id)
             if monitor:
                 await bot.send_message(
                     chat_id=monitor,
