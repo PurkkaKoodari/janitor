@@ -17,13 +17,11 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import asyncio, glob, importlib.util, os, sys, threading, time
+import asyncio, glob, os, subprocess, sys, threading, time
+from dataclasses import dataclass
 from html import escape
-from importlib.abc import Loader
-from importlib.machinery import ModuleSpec
 from typing import Any, cast
 
-from pydantic import ValidationError
 from telegram import Bot, Message, Update, User
 from telegram.ext import (
     Application,
@@ -57,6 +55,7 @@ from janitorbot.db import (
     effective_member_chats,
     effective_moderated_chats,
     effective_spam_checked_chats,
+    init_db,
     purge_old_reasonings,
     record_join,
 )
@@ -262,30 +261,77 @@ async def post_init(app: Application[Bot, Any, Any, Any, Any, Any]) -> None:
     app.create_task(purge_old_reasonings_loop())
 
 
-def _new_config_error() -> str | None:
-    """
-    Load the current config.toml with a fresh import of the config module, leaving the running
-    config untouched. Returns a description of the problem, or None if the config is valid.
-    """
+# Exit status of the restart check for problems in config.toml itself, rather than in the code.
+_CONFIG_ERROR_STATUS = 78
+
+# Imports the launcher and every package module, printing the first error to stdout. Modules must
+# not touch the database on import, as the running bot is still using it.
+_RESTART_CHECK_SCRIPT = f"""
+import importlib, pkgutil, sys, tomllib
+name = "janitorbot.config"
+try:
+    from pydantic import ValidationError
     try:
-        # The module is not added to sys.modules, so the rest of the bot keeps using the old one.
-        spec = cast(ModuleSpec, importlib.util.find_spec("janitorbot.config"))
-        cast(Loader, spec.loader).exec_module(importlib.util.module_from_spec(spec))
+        importlib.import_module(name)
     except ValidationError as e:
         # The default message contains input values, which may include the bot token or API key.
-        return "\n".join(
-            f"{".".join(map(str, error["loc"]))}: {error["msg"]}"
-            for error in e.errors(include_input=False)
+        for error in e.errors(include_input=False):
+            print(".".join(map(str, error["loc"])), error["msg"], sep=": ")
+        sys.exit({_CONFIG_ERROR_STATUS})
+    except (tomllib.TOMLDecodeError, OSError) as e:
+        print(type(e).__name__, e, sep=": ")
+        sys.exit({_CONFIG_ERROR_STATUS})
+    import janitorbot
+    for module in pkgutil.iter_modules(janitorbot.__path__, "janitorbot."):
+        name = module.name
+        importlib.import_module(name)
+    name = "janitor"
+    importlib.import_module(name)
+except Exception as e:
+    print(name, type(e).__name__, e, sep=": ")
+    raise
+"""
+
+
+@dataclass(frozen=True)
+class RestartError:
+    """A problem that would prevent the bot from starting with the current files."""
+
+    in_config: bool
+    """Whether the problem is in config.toml, rather than in the code or its dependencies."""
+    description: str
+
+
+def _restart_error() -> RestartError | None:
+    """
+    Import all current code and load the current config.toml in a new process, so that the code, its
+    dependencies and the config are loaded as they would be after a restart. Returns the problem, or
+    None if the bot can be restarted.
+    """
+    try:
+        # stderr is inherited, so the traceback of a code error ends up in the bot's log.
+        result = subprocess.run(
+            [sys.executable, "-c", _RESTART_CHECK_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=60,
         )
     except Exception as e:
-        return f"{type(e).__name__}: {e}"
-    return None
+        return RestartError(False, f"{type(e).__name__} when checking the new code")
+    if result.returncode == 0:
+        return None
+    return RestartError(
+        in_config=result.returncode == _CONFIG_ERROR_STATUS,
+        description=result.stdout.strip() or f"Check exited with status {result.returncode}",
+    )
 
 
 def _watch_and_restart(bot: Bot, loop: asyncio.AbstractEventLoop) -> None:
     """
-    Restart the bot when its files change, as long as the new config can be loaded. Runs in its own
-    thread, using the bot on the given event loop to report config errors to the super admin.
+    Restart the bot when its files change, as long as the current code can be imported and the
+    current config loaded. Runs in its own thread, using the bot on the given event loop to report
+    errors to the super admin.
     """
     # Watch the launcher, the config, and every package module so any code change restarts the bot.
     watched = ["janitor.py", "config.toml"] + glob.glob("janitorbot/*.py")
@@ -304,29 +350,32 @@ def _watch_and_restart(bot: Bot, loop: asyncio.AbstractEventLoop) -> None:
         if not changed:
             continue
 
-        if (error := _new_config_error()) is None:
+        if (error := _restart_error()) is None:
             logger.info("Files changed, restarting: %s", ", ".join(changed))
             os.execv(sys.executable, [sys.executable] + sys.argv)
 
-        if set(changed) - {"config.toml"}:
-            reason = f"Code files were updated, but the current config.toml failed to load with the new code"
+        if not error.in_config:
+            reason = "The current code failed to load (perhaps you need to update dependencies?)"
+        elif set(changed) - {"config.toml"}:
+            reason = "Code files were updated, but the current config.toml failed to load with the new code"
         else:
             reason = "Failed to load the changed config.toml"
-        logger.error("%s, not restarting: %s", reason, error)
+        logger.error("%s, not restarting: %s", reason, error.description)
         try:
             # Sent even in quiet mode, as the bot keeps running with outdated config or code.
             asyncio.run_coroutine_threadsafe(
                 bot.send_message(
                     chat_id=cfg.admins[0],
-                    text=f"{reason}. Not restarting.\n\n{error}"[:4095],
+                    text=f"{reason}. Not restarting.\n\n{error.description}"[:4095],
                 ),
                 loop,
             ).result(timeout=60)
         except Exception:
-            logger.error("Failed to notify the super admin of the config error", exc_info=True)
+            logger.error("Failed to notify the super admin of the restart error", exc_info=True)
 
 
 def main():
+    init_db()
     app = (
         Application.builder()
         .token(cfg.bot_token)

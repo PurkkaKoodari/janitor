@@ -32,16 +32,9 @@ type CheckStatus = Literal["pending", "done", "failed"]
 type ActionKind = Literal["report", "delete", "ban"]
 type ActionResult = Literal["done", "skipped", "failed"]
 
-db = sqlite3.connect(cfg.db_name)
-cursor = db.cursor()
-
-migrate(
-    db,
-    channel=cfg.channel_forwarding.channel,
-    source_chats=cfg.channel_forwarding.source,
-    a_b_threshold=(cfg.llm.a_b_test_config() or cfg.llm).threshold,
-)
-cursor.execute("PRAGMA foreign_keys = ON")
+# Assigned by init_db(), so that importing this module doesn't touch the database.
+db: sqlite3.Connection
+cursor: sqlite3.Cursor
 
 
 def fail_interrupted_checks() -> None:
@@ -53,9 +46,6 @@ def fail_interrupted_checks() -> None:
     db.commit()
 
 
-fail_interrupted_checks()
-
-
 @dataclass
 class ChatSettings:
     """Per-chat settings stored in the chats table. None means the config default."""
@@ -65,19 +55,37 @@ class ChatSettings:
     delete_join_leave: bool | None = None
 
 
+# In-memory copies of the chats and admins tables, loaded by init_db().
 db_chats: dict[int, ChatSettings] = {}
-cursor.execute("SELECT id, purpose, mode, delete_join_leave FROM chats")
-for _row in cursor.fetchall():
-    db_chats[_row[0]] = ChatSettings(
-        purpose=_row[1],
-        mode=_row[2],
-        delete_join_leave=None if _row[3] is None else bool(_row[3]),
-    )
-
 db_admins: set[int] = set()
-cursor.execute("SELECT id FROM admins")
-for _row in cursor.fetchall():
-    db_admins.add(_row[0])
+
+
+def init_db() -> None:
+    """
+    Open and migrate the configured database, fail checks interrupted by a restart, and load the
+    in-memory chats and admins. Must be called once before using anything else in this module.
+    """
+    global db, cursor
+    db = sqlite3.connect(cfg.db_name)
+    cursor = db.cursor()
+    migrate(
+        db,
+        channel=cfg.channel_forwarding.channel,
+        source_chats=cfg.channel_forwarding.source,
+        a_b_threshold=(cfg.llm.a_b_test_config() or cfg.llm).threshold,
+    )
+    cursor.execute("PRAGMA foreign_keys = ON")
+    fail_interrupted_checks()
+
+    cursor.execute("SELECT id, purpose, mode, delete_join_leave FROM chats")
+    for chat_id, purpose, mode, delete_join_leave in cursor.fetchall():
+        db_chats[chat_id] = ChatSettings(
+            purpose=purpose,
+            mode=mode,
+            delete_join_leave=None if delete_join_leave is None else bool(delete_join_leave),
+        )
+    cursor.execute("SELECT id FROM admins")
+    db_admins.update(user_id for (user_id,) in cursor.fetchall())
 
 
 type SQLValue = int | float | str | bytes | None

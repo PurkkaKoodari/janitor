@@ -38,7 +38,7 @@ uv run black .
 
 ## Architecture
 
-The bot logic lives in the `janitorbot/` package, split into focused modules. Config, DB, and OpenRouter client are initialized at **module level** on import.
+The bot logic lives in the `janitorbot/` package, split into focused modules. Config and the OpenRouter client are initialized at **module level** on import. The database is opened by `init_db()`, called from `main()`; importing modules must never touch it.
 
 - `janitorbot/log.py` — logging setup and the per-message `logger` proxy
 - `janitorbot/util.py` — `spawn_task` for tracked fire-and-forget background tasks
@@ -95,7 +95,7 @@ Every spam-checked message, its checks, their LLM samples and the resulting dele
 
 ### Auto-restart
 
-A background daemon thread (`_watch_and_restart`) polls `janitor.py`, `config.toml`, and all `janitorbot/*.py` package files every second and calls `os.execv` to restart when any of them changes. If the new config fails to load, it notifies the superadmin (even in `quiet` mode) and keeps the old process running until the next change.
+A background daemon thread (`_watch_and_restart`) polls `janitor.py`, `config.toml`, and all `janitorbot/*.py` package files every second and calls `os.execv` to restart when any of them changes. It first imports all code and loads the config in a subprocess; if that fails (e.g. invalid config or outdated dependencies), it notifies the superadmin (even in `quiet` mode) and keeps the old process running until the next change.
 
 ### Database
 

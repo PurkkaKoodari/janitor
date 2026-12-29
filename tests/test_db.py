@@ -1,6 +1,7 @@
 """Tests for recording and querying messages, checks, samples, actions and mirrors."""
 
 import time
+from pathlib import Path
 
 import pytest
 
@@ -587,3 +588,31 @@ class TestPendingCheckKinds:
         ids = [D.start_check(source(1), kind) for kind in ("primary", "resample", "a_b_test")]
         D.fail_interrupted_checks()
         assert [check(check_id).status for check_id in ids] == ["failed"] * 3
+
+
+def test_init_db_loads_existing_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reopening a database file loads its chats and admins and fails its pending checks."""
+    # Registers the shared in-memory connection to be restored after the test.
+    monkeypatch.setattr(D, "db", D.db)
+    monkeypatch.setattr(D, "cursor", D.cursor)
+    monkeypatch.setattr(cfg, "db_name", str(tmp_path / "bot.db"))
+    D.init_db()
+    first = D.db
+    D.cursor.execute(
+        "INSERT INTO chats (id, purpose, mode, delete_join_leave) VALUES (-7, 'memes', 'test', 1)"
+    )
+    D.cursor.execute("INSERT INTO admins (id) VALUES (42)")
+    check_id = D.start_check(source(1))
+    first.commit()
+    first.close()
+    D.db_chats.clear()
+    D.db_admins.clear()
+
+    D.init_db()
+    try:
+        assert D.db_chats == {-7: D.ChatSettings("memes", "test", True)}
+        assert D.db_admins == {42}
+        D.cursor.execute("SELECT status FROM checks WHERE check_id = ?", [check_id])
+        assert D.cursor.fetchall() == [("failed",)]
+    finally:
+        D.db.close()

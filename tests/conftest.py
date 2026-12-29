@@ -1,6 +1,6 @@
 """
-Test setup. The bot loads config.toml from the working directory and opens its database on import,
-so a test config with an in-memory database is loaded before any bot module is imported.
+Test setup. The bot loads config.toml from the working directory on import, so a test config with an
+in-memory database is loaded before any bot module is imported. The database is then initialized.
 """
 
 import os, tempfile
@@ -48,6 +48,8 @@ finally:
     os.chdir(_cwd)
 
 from janitorbot import db as _db  # noqa: E402
+
+_db.init_db()
 
 # Tables in an order that respects foreign keys when deleting.
 _TABLES = (

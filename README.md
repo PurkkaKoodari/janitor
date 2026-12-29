@@ -64,7 +64,7 @@ Every setting is explained in a comment in `config.example.toml`.
 uv run python janitor.py
 ```
 
-The bot restarts on its own whenever `config.toml` (or its code) changes, so you don't need to restart it by hand after editing the config. If the new config is invalid or needs to be updated for the new code, the bot keeps running with the old one and messages the super admin about the problem.
+The bot restarts on its own whenever `config.toml` (or its code) changes, so you don't need to restart it by hand after editing the config. If the new config is invalid or needs to be updated for the new code, or the new code can't be loaded (for example because its dependencies are out of date), the bot keeps running with the old config and code, and messages the super admin about the problem.
 
 ### 6. Set up a monitor chat (optional)
 
