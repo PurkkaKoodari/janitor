@@ -9,7 +9,7 @@ dependencies = [
     "httpx>=0.28.1",
     "openrouter>=0.9.1",
     "pydantic>=2.13.4",
-    "python-telegram-bot>=22.8",
+    "python-telegram-bot @ git+https://github.com/python-telegram-bot/python-telegram-bot@c8bcd29b9cc3e1a77be97f61ebc31ba3f67b2b8b",
 ]
 
 [tool.setuptools]

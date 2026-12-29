@@ -356,7 +356,7 @@ async def llm_user_message(parsed: ParsedMessage) -> tuple[str, bool]:
             # A Telegram link with a description always gets forwarded to the LLM.
             viable = True
 
-    parts = [text.strip()]
+    parts = [text.strip()] if text.strip() else []
 
     if media_info:
         parts.append(f"<attachments>{media_info}</attachments>")
