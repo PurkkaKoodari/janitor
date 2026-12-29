@@ -192,6 +192,24 @@ def test_migrate_is_idempotent() -> None:
     assert {table: rows(db, f"SELECT * FROM {table}") for table in NEW_TABLES} == before
 
 
+def test_migrate_from_version_1() -> None:
+    fresh = sqlite3.connect(":memory:")
+    migrate(fresh, CHANNEL, [SOURCE_1], 0.5)
+    db = sqlite3.connect(":memory:")
+    migrate(db, CHANNEL, [SOURCE_1], 0.5)
+    db.execute("ALTER TABLE llm_configs DROP COLUMN reasoning_source")
+    db.execute("INSERT INTO llm_configs VALUES (?, 'model', 0.5, 'medium', 'prompt')", [SP_HASH])
+    db.execute("PRAGMA user_version = 1")
+    db.commit()
+    migrate(db, CHANNEL, [SOURCE_1], 0.5)
+    assert rows(db, "PRAGMA user_version") == [(SCHEMA_VERSION,)]
+    assert rows(db, "SELECT * FROM llm_configs") == [
+        (SP_HASH, "model", 0.5, "medium", "prompt", "trace")
+    ]
+    columns = "PRAGMA table_info(llm_configs)"
+    assert rows(db, columns) == rows(fresh, columns)
+
+
 def test_newer_version_is_rejected() -> None:
     db = sqlite3.connect(":memory:")
     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")

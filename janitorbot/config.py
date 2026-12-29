@@ -49,6 +49,9 @@ class Rule(StrictModel):
 
 
 Mode = Literal["test", "delete", "ban"]
+# Where the reasoning for LLM verdicts comes from: the model's native reasoning trace, or a field
+# requested in its JSON output.
+ReasoningSource = Literal["trace", "output"]
 
 
 class ChatsConfig(StrictModel):
@@ -114,6 +117,7 @@ class ABTestConfig(StrictModel):
     model: SameAsA | str = False
     temperature: SameAsA | float = False
     reasoning_effort: SameAsA | Effort = False
+    reasoning_source: SameAsA | ReasoningSource = False
     system_prompt: SameAsA | str = False
     threshold: SameAsA | float = False
     multisample_threshold: SameAsA | float = False
@@ -125,6 +129,7 @@ class LLMConfig(StrictModel):
     model: str
     temperature: float = 0.5
     reasoning_effort: Effort = "medium"
+    reasoning_source: ReasoningSource = "trace"
     timeout: float = 15.0
     retry_delay: float = 1.0
     retry_count: int = 2

@@ -98,7 +98,7 @@ max_nonspam_messages = 2
 openrouter_key = "FILLME"
 
 # OpenRouter LLM model to use for spam detection. See https://openrouter.ai/models for available models.
-# Make sure to disable report_no_reasoning if the model doesn't return reasoning traces.
+# Set reasoning_source = "output" if the model doesn't return reasoning traces.
 model = "openai/gpt-oss-20b"
 
 # Temperature for the LLM. Lower values make the output more consistent.
@@ -106,6 +106,12 @@ temperature = 0.5
 
 # Reasoning effort for the LLM. Null to use the default for the model.
 reasoning_effort = "medium"
+
+# Where to get the reasoning shown to admins for each verdict.
+#   trace  – the model's own reasoning trace
+#   output – ask the model to write its reasoning in the JSON output before the probability,
+#            for models that don't return reasoning traces
+reasoning_source = "trace"
 
 # Timeout in seconds for the LLM API call. Timeouts cause a retry.
 timeout = 15.0
@@ -186,7 +192,7 @@ missed_resample_days = 2
 report_provider_issues = true
 
 # Consider it a provider issue if the LLM returns no reasoning for a message.
-# Some models simply don't output reasoning; those are not recommended, though.
+# If the model doesn't return reasoning traces, set reasoning_source = "output" or disable this.
 report_no_reasoning = true
 
 # Outlier threshold for debugging. The bot will send the super admin a message if samples are
@@ -206,6 +212,7 @@ reasoning_retention_days = 90
 model = false
 temperature = false
 reasoning_effort = false
+reasoning_source = false
 system_prompt = false
 threshold = false
 multisample_threshold = false

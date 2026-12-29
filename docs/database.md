@@ -39,7 +39,7 @@ LLM calls of a check: samples with `prob`, or failed calls (including retries) w
 
 ### `llm_configs`
 
-Model, temperature, reasoning effort and system prompt behind each `system_prompt_hash`.
+Model, temperature, reasoning effort, reasoning source and system prompt behind each `system_prompt_hash`.
 
 ### `actions`
 

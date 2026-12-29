@@ -77,14 +77,14 @@ The bot logic lives in the `janitorbot/` package, split into focused modules. Co
 2. **Spam check** (`check_spam`):
    - Regex patterns from `config.spam.regex` checked first (no LLM call)
    - Messages shorter than `llm.min_length` skip LLM
-   - LLM call via OpenRouter returns `{"prob": float}` using structured JSON output
+   - LLM call via OpenRouter returns `{"prob": float}` using structured JSON output, preceded by a `reasoning` string if `llm.reasoning_source` is `output`
    - If `prob >= threshold`, calls `attempt_delete_ban`
    - If a fresh LLM verdict is spam, recent earlier copies in moderated chats that a single LLM sample or a cached verdict cleared are resampled in the background, once per system prompt (`resample_missed_spam`)
    - If `[llm.a_b_test]` overrides are set (`LLMConfig.a_b_test_config()`), the message is re-checked in the background with the B config and differing verdicts are reported
 3. **Channel forwarding** (`forward_to_channel`, called by `process_message` once spam checks pass): ignore rules → length heuristics → copies to channel with "See message" / "Delete this" buttons
 4. The `mirrors` table maps channel messages to their source messages, enabling reply threading and self-deletion
 
-Every spam-checked message, its checks, their LLM samples and the resulting delete/ban/report actions are recorded in the database. LLM verdicts are cached: a message whose LLM input matches identically reuses the median of all recorded LLM samples for it instead of calling the LLM. The cache key covers the system prompt, model, temperature and reasoning effort.
+Every spam-checked message, its checks, their LLM samples and the resulting delete/ban/report actions are recorded in the database. LLM verdicts are cached: a message whose LLM input matches identically reuses the median of all recorded LLM samples for it instead of calling the LLM. The cache key covers the system prompt, model, temperature, reasoning effort and reasoning source.
 
 ### Moderation modes (per chat, default `spam.mode`)
 

@@ -4,13 +4,13 @@ import asyncio
 from collections.abc import Iterator
 from itertools import count
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from openrouter.components import ChatResult
 
 from janitorbot import llm, util
-from janitorbot.config import LLMConfig, cfg
+from janitorbot.config import ABTestConfig, LLMConfig, cfg
 from janitorbot.llm import DeferredLLMError, LLMError, llm_check, llm_multisample
 from janitorbot.models import SampleMeta, Verdict
 
@@ -316,3 +316,42 @@ def test_timeout_without_response_latency(api: list[str]) -> None:
     meta = error.failed_sample.meta
     assert meta.generation_id is None
     assert meta.latency_ms < 95
+
+
+def test_output_reasoning_is_preferred(api: list[str]) -> None:
+    api.append('{"reasoning": "from output", "prob": 0.1}')
+    recorded: Recorded = []
+    verdict = check([], recorded=recorded)
+    assert [sample.reasoning for sample in verdict.samples] == ["from output"]
+    assert recorded[0][1] == "from output"
+
+
+@pytest.mark.parametrize("reasoning", ['""', "null"])
+def test_empty_output_reasoning_falls_back_to_trace(api: list[str], reasoning: str) -> None:
+    api.append(f'{{"reasoning": {reasoning}, "prob": 0.1}}')
+    verdict = check([])
+    assert [sample.reasoning for sample in verdict.samples] == ["because"]
+
+
+def test_reasoning_requested_before_prob(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[dict[str, Any]] = []
+
+    async def fake_send(**kwargs: Any) -> ChatResult:
+        requests.append(kwargs)
+        return response('{"prob": 0.1}', "gen-1")
+
+    monkeypatch.setattr(llm.or_client.chat, "send_async", fake_send)
+    for source in ("trace", "output"):
+        llm_cfg = LLM_CFG.model_copy(update={"reasoning_source": source})
+        asyncio.run(llm.llm_api("message", "prompt", llm_cfg))
+    schemas = [request["response_format"].json_schema.schema_ for request in requests]
+    assert [list(schema["properties"]) for schema in schemas] == [["prob"], ["reasoning", "prob"]]
+    assert [schema["required"] for schema in schemas] == [["prob"], ["reasoning", "prob"]]
+
+
+def test_a_b_test_reasoning_source() -> None:
+    llm_cfg = LLM_CFG.model_copy(update={"reasoning_source": "output"})
+    assert llm_cfg.a_b_test_config() is None
+    a_b_test = ABTestConfig(reasoning_source="trace")
+    b_cfg = llm_cfg.model_copy(update={"a_b_test": a_b_test}).a_b_test_config()
+    assert b_cfg is not None and b_cfg.reasoning_source == "trace"

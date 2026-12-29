@@ -17,14 +17,14 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Database schema creation and migration from the unversioned legacy schemas."""
+"""Database schema creation and migration from older versions and unversioned legacy schemas."""
 
 import sqlite3
 from typing import TypedDict
 
 from janitorbot.log import logger
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 INTERRUPTED_REASONING = "Interrupted by restart"
 
@@ -80,7 +80,8 @@ CREATE TABLE llm_configs (
     model TEXT NOT NULL,
     temperature REAL,
     reasoning_effort TEXT,
-    system_prompt TEXT NOT NULL
+    system_prompt TEXT NOT NULL,
+    reasoning_source TEXT NOT NULL DEFAULT 'trace'
 );
 
 CREATE TABLE samples (
@@ -505,6 +506,13 @@ def _migrate_legacy(
         cursor.execute(f"DROP TABLE IF EXISTS {table}")
 
 
+def _migrate_v1(cursor: sqlite3.Cursor) -> None:
+    """Migrate version 1 to 2: record the reasoning source, which was always the trace."""
+    cursor.execute(
+        "ALTER TABLE llm_configs ADD COLUMN reasoning_source TEXT NOT NULL DEFAULT 'trace'"
+    )
+
+
 def migrate(
     db: sqlite3.Connection, channel: int, source_chats: list[int], a_b_threshold: float
 ) -> None:
@@ -528,7 +536,11 @@ def migrate(
     cursor.execute("BEGIN")
     try:
         logger.info("Migrating database from schema version %d to %d", version, SCHEMA_VERSION)
-        _migrate_legacy(cursor, channel, source_chats, a_b_threshold)
+        if version == 0:
+            # Creates the current schema directly.
+            _migrate_legacy(cursor, channel, source_chats, a_b_threshold)
+        elif version == 1:
+            _migrate_v1(cursor)
         cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         cursor.execute("PRAGMA foreign_key_check")
         if violations := cursor.fetchall():

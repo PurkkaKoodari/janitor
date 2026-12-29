@@ -1,6 +1,7 @@
 """Tests for recording and querying messages, checks, samples, actions and mirrors."""
 
-import time
+import hashlib, time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -161,6 +162,21 @@ class TestChecks:
         record(source(2), llm_verdict(0.2))
         D.cursor.execute("SELECT model, system_prompt FROM llm_configs")
         assert D.cursor.fetchall() == [("test/model", "Purpose: testing")]
+
+    def test_reasoning_source_is_part_of_llm_config(self) -> None:
+        output_cfg = cfg.llm.model_copy(update={"reasoning_source": "output"})
+        prompt = "Purpose: testing"
+        trace_hash = D.system_prompt_hash(prompt, cfg.llm)
+        output_hash = D.system_prompt_hash(prompt, output_cfg)
+        assert trace_hash != output_hash
+        # The default must keep the hashes from before the setting existed.
+        key = f"test/model\n0.5\nmedium\n{prompt}"
+        assert trace_hash == hashlib.blake2b(key.encode(), digest_size=8).digest()
+
+        check_input = replace(llm_input(), sp_hash=output_hash, llm_cfg=output_cfg)
+        D.record_check(source(1), llm_verdict(0.1), check_input)
+        D.cursor.execute("SELECT system_prompt_hash, reasoning_source FROM llm_configs")
+        assert D.cursor.fetchall() == [(output_hash, "output")]
 
 
 class TestCache:

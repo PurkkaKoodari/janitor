@@ -20,7 +20,7 @@
 import asyncio, json, time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import cast
+from typing import Any, cast
 
 import httpx
 
@@ -141,6 +141,28 @@ def _sample_meta(
         return meta
 
 
+def _output_schema(llm_cfg: LLMConfig) -> dict[str, Any]:
+    """Return the JSON schema of the LLM output, including reasoning if the config requests it."""
+    properties: dict[str, Any] = {}
+    if llm_cfg.reasoning_source == "output":
+        properties["reasoning"] = {
+            "type": "string",
+            "description": "Brief reasoning about why the message is spam or not",
+        }
+    properties["prob"] = {
+        "type": "number",
+        "description": "Probability that the message is spam",
+        "minimum": 0,
+        "maximum": 1,
+    }
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
 async def llm_api(user_message: str, system_prompt: str, llm_cfg: LLMConfig) -> ChatResult:
     """
     Call the LLM API with the given user message, system prompt and LLM config, and return the
@@ -163,19 +185,7 @@ async def llm_api(user_message: str, system_prompt: str, llm_cfg: LLMConfig) -> 
             json_schema=ChatJSONSchemaConfig(
                 name="spam_prob",
                 strict=True,
-                schema_={
-                    "type": "object",
-                    "properties": {
-                        "prob": {
-                            "type": "number",
-                            "description": "Probability that the message is spam",
-                            "minimum": 0,
-                            "maximum": 1,
-                        },
-                    },
-                    "required": ["prob"],
-                    "additionalProperties": False,
-                },
+                schema_=_output_schema(llm_cfg),
             ),
         ),
     )
@@ -185,14 +195,19 @@ def _parse_llm_response(response: ChatResult) -> tuple[float, str, int | None]:
     """
     Parse the LLM response and return (probability, reasoning, usage).
 
+    Reasoning in the JSON output, if requested, is preferred over the model's reasoning trace.
+
     This should pass for any valid responses.
     """
     content = cast(str, response.choices[0].message.content)
-    prob = json.loads(content)["prob"]
+    output = json.loads(content)
+    prob = output["prob"]
     if not isinstance(prob, (float, int)):
         raise ValueError(f"Invalid prob value: {type(prob).__name__}: {prob}")
 
-    reasoning = response.choices[0].message.reasoning or ""
+    reasoning = output.get("reasoning")
+    if not isinstance(reasoning, str) or not reasoning.strip():
+        reasoning = response.choices[0].message.reasoning or ""
     usage = response.usage.total_tokens if response.usage else None
 
     return float(prob), reasoning, usage
@@ -469,7 +484,7 @@ async def llm_check(
 
     # Complain if the provider returned no reasoning.
     if llm_cfg.report_no_reasoning and not reasoning.strip():
-        exc = ValueError("No reasoning returned by OpenRouter")
+        exc = ValueError("No reasoning returned by the LLM")
         _handle_llm_error_async(
             task,
             exc,
