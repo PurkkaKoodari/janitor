@@ -25,7 +25,7 @@ from typing import cast
 
 import httpx
 
-from telegram import Message, MessageEntity, User
+from telegram import InlineKeyboardMarkup, Message, MessageEntity, User
 from telegram.helpers import escape_markdown
 
 from janitorbot.config import Rule, cfg
@@ -49,8 +49,8 @@ class OverrideError(Exception):
 @dataclass(eq=False)
 class ParsedMessage:
     """
-    A message's text and attachment description. For admin DMs, also the admin commands parsed
-    from its leading lines, in which case the text is the remaining body.
+    A message's text, attachment description and inline keyboard. For admin DMs, also the admin
+    commands parsed from its leading lines, in which case the text is the remaining body.
     """
 
     purpose: str | None = None
@@ -59,6 +59,7 @@ class ParsedMessage:
     search: bool = False
     text: str = ""
     media: str = ""
+    keyboard: str = ""
 
     @property
     def has_overrides(self) -> bool:
@@ -92,6 +93,7 @@ class ParsedMessage:
             search=previous.search and not self.has_overrides,
             text=self.text,
             media=self.media,
+            keyboard=self.keyboard,
         )
 
     def describe_overrides(self) -> str:
@@ -110,7 +112,7 @@ class ParsedMessage:
         Return a copy with leading command lines parsed from an admin message. Evaluation commands
         can be given in any order; ``search`` takes the rest of the message as its content.
         """
-        parsed = ParsedMessage(media=self.media)
+        parsed = ParsedMessage(media=self.media, keyboard=self.keyboard)
         seen: set[str] = set()
         lines = self.text.split("\n")
         for index, line in enumerate(lines):
@@ -149,6 +151,17 @@ class ParsedMessage:
         return parsed
 
 
+def markdown_link(label: str, url: str | None) -> str:
+    """
+    Format a Markdown ``[label](url)`` link, or just ``[label]`` without a URL. Only the structural
+    Markdown characters needed to keep the link well-formed are escaped.
+    """
+    label = re.sub(r"([\\\[\]])", r"\\\1", label)
+    if not url:
+        return f"[{label}]"
+    return f"[{label}]({escape_markdown(url, version=2, entity_type=MessageEntity.TEXT_LINK)})"
+
+
 def expand_links(text: str, entities: Sequence[MessageEntity]) -> str:
     """
     Expand hidden-URL link entities (``text_link``) in ``text`` to Markdown ``[label](url)``.
@@ -170,19 +183,35 @@ def expand_links(text: str, entities: Sequence[MessageEntity]) -> str:
     last = 0
     for entity in links:
         start, end = entity.offset * 2, (entity.offset + entity.length) * 2
-        # Leave non-link text verbatim so the existing plain-text regexes keep matching; only
-        # escape the structural Markdown characters needed to keep the link well-formed.
+        # Leave non-link text verbatim so the existing plain-text regexes keep matching.
         parts.append(utf16[last:start].decode("utf-16-le"))
-        label = re.sub(r"([\\\[\]])", r"\\\1", utf16[start:end].decode("utf-16-le"))
-        url = escape_markdown(cast(str, entity.url), version=2, entity_type=MessageEntity.TEXT_LINK)
-        parts.append(f"[{label}]({url})")
+        parts.append(markdown_link(utf16[start:end].decode("utf-16-le"), entity.url))
         last = end
     parts.append(utf16[last:].decode("utf-16-le"))
     return "".join(parts)
 
 
+def describe_keyboard(markup: InlineKeyboardMarkup | None) -> str:
+    """
+    Describe the buttons of an inline keyboard as Markdown links, one row per line. Buttons that
+    don't open a URL only have their label.
+    """
+    if not markup:
+        return ""
+    rows: list[str] = []
+    for row in markup.inline_keyboard:
+        buttons: list[str] = []
+        for button in row:
+            target = button.web_app or button.login_url or button
+            buttons.append(markdown_link(button.text, target.url))
+        rows.append(" ".join(buttons))
+    return "\n".join(rows)
+
+
 def parse_message(msg: Message) -> ParsedMessage:
-    """Return the message's text, with links expanded, and attachment description."""
+    """
+    Return the message's text, with links expanded, attachment description and inline keyboard.
+    """
     # Describe any attachments to the message.
     if msg.contact is not None:  # Contact → "contact: <name>"
         name = f"{msg.contact.first_name or ""} {msg.contact.last_name or ""}".strip()
@@ -213,7 +242,7 @@ def parse_message(msg: Message) -> ParsedMessage:
     if preview and preview.url and str(preview.url) not in text:
         text += f"\n{preview.url}"
 
-    return ParsedMessage(text=text, media=media_info)
+    return ParsedMessage(text=text, media=media_info, keyboard=describe_keyboard(msg.reply_markup))
 
 
 def extract_mentions(msg: Message) -> list[str]:
@@ -300,20 +329,23 @@ TME_LINK_REGEX = re.compile(r"https?://t\.me/[^\s)\]]+")
 
 async def llm_user_message(parsed: ParsedMessage) -> tuple[str, bool]:
     """Build the user message content to send to the LLM, embedding attachment info and any
-    linked Telegram post description as an <attachments> tag, as described in the system
-    prompt's <message_format> section.
+    linked Telegram post description as an <attachments> tag and any inline keyboard as a
+    <keyboard> tag, as described in the system prompt's <message_format> section.
 
     Return the user message and a boolean indicating if the message has enough data to be worth checking via LLM.
     """
-    # A media with a description always gets forwarded to the LLM.
-    # This is checked via formatting, as any media_info usually exceeds cfg.llm.min_length.
     text = parsed.text
     media_info = parsed.media
+    # Short-circuit the LLM check for short messages, as they are unlikely to be spam
+    # and it's not worth the cost and false positives to check them.
+    # A media with a description or an inline keyboard always gets forwarded to the LLM.
+    # This is checked via formatting, as any media_info usually exceeds cfg.llm.min_length.
     viable = (
         len(text) >= cfg.llm.min_length
         or "\n\n" in media_info
         or ":" in media_info
         or bool(CJK_REGEX.search(text))
+        or bool(parsed.keyboard)
     )
 
     tme_link = TME_LINK_REGEX.search(text)
@@ -324,10 +356,13 @@ async def llm_user_message(parsed: ParsedMessage) -> tuple[str, bool]:
             # A Telegram link with a description always gets forwarded to the LLM.
             viable = True
 
-    if media_info:
-        media_info = f"<attachments>{media_info}</attachments>"
+    parts = [text.strip()]
 
-    # Short-circuit the LLM check for short messages, as they are unlikely to be spam
-    # and it's not worth the cost and false positives to check them.
-    user_message = f"{text}\n\n{media_info}".strip()
+    if media_info:
+        parts.append(f"<attachments>{media_info}</attachments>")
+
+    if parsed.keyboard:
+        parts.append(f"<keyboard>{parsed.keyboard}</keyboard>")
+
+    user_message = "\n\n".join(parts)
     return user_message, viable

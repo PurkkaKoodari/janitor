@@ -63,6 +63,7 @@ class SpamConfig(StrictModel):
     forwarded_story: bool = True
     channel_forwarded_with_keyboard: bool = True
     channel_forwarded_cyrillic_and_links: bool = True
+    via_bot_forwarded_with_keyboard: bool = True
     suspicious_link_regex: str = r"@\w+|https?://t\.me|https?://vk\."
 
 

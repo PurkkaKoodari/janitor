@@ -432,6 +432,24 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
             )
             return False
 
+    if (
+        cfg.spam.via_bot_forwarded_with_keyboard
+        and chat_id in effective_spam_checked_chats()
+        and msg.forward_origin
+        and msg.via_bot
+        and msg.reply_markup
+    ):
+        await attempt_delete_ban(
+            bot,
+            source,
+            parsed,
+            Verdict.spam_by(
+                "via_bot_keyboard",
+                f"Forwarded message via bot @{msg.via_bot.username} with inline keyboard",
+            ),
+        )
+        return False
+
     # Also check for spam regexes. These can save cost and time by avoiding LLM checks for obvious spam.
     if (
         not parsed.debug

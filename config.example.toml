@@ -53,6 +53,10 @@ channel_forwarded_with_keyboard = true
 # suspicious link (matched by suspicious_link_regex) as spam.
 channel_forwarded_cyrillic_and_links = true
 
+# Treat forwarded messages that were originally sent via an inline bot and contain an inline
+# keyboard as spam. Using inline bots directly in the chat is not affected.
+via_bot_forwarded_with_keyboard = true
+
 # Link pattern used by the channel_forwarded_cyrillic_and_links check.
 suspicious_link_regex = '@\w+|https?://t\.me|https?://vk\.'
 
@@ -141,6 +145,7 @@ Remember that the message may contain Finnish and/or typos; if you don't underst
 
 <message_format>
 The user message may contain a <attachments> tag, which describes any attachments to the message.
+It may also contain a <keyboard> tag, which lists the buttons attached to the message by a bot, one row per line, as [label](url), or [label] for buttons without a link.
 </message_format>
 
 Output a probability between 0.0 and 1.0 that the message is spam."""

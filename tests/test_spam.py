@@ -1,14 +1,27 @@
 """Tests for spam check recording helpers."""
 
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import AsyncMock
 
+import pytest
 from openrouter.operations import GetGenerationData
+from telegram import (
+    Bot,
+    Chat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    MessageOriginHiddenUser,
+    User,
+)
 
 from janitorbot import db as D
 from janitorbot import spam
 from janitorbot.llm import LLMError
+from janitorbot.messages import parse_message
 from janitorbot.models import FailedSample, MessageSource, SampleMeta
 
 
@@ -52,3 +65,50 @@ def test_generation_stats_recorded_when_looked_up() -> None:
     # The pending check got the sampled content's hashes.
     D.cursor.execute("SELECT content_hash FROM checks WHERE check_id = ?", [check_id])
     assert D.cursor.fetchall() == [(D.content_hash("hello"),)]
+
+
+@pytest.mark.parametrize(
+    ("forwarded", "via_bot", "keyboard", "enabled", "spam_expected"),
+    [
+        (True, True, True, True, True),
+        (False, True, True, True, False),
+        (True, False, True, True, False),
+        (True, True, False, True, False),
+        (True, True, True, False, False),
+    ],
+)
+def test_forwarded_via_bot_keyboard(
+    monkeypatch: pytest.MonkeyPatch,
+    forwarded: bool,
+    via_bot: bool,
+    keyboard: bool,
+    enabled: bool,
+    spam_expected: bool,
+) -> None:
+    now = datetime.now(timezone.utc)
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("Win", url="https://example.com")]])
+    msg = Message(
+        1,
+        now,
+        Chat(-2, "supergroup", title="chat"),
+        from_user=User(5, "user", False),
+        text="this message is long enough for the LLM",
+        forward_origin=MessageOriginHiddenUser(now, "someone") if forwarded else None,
+        via_bot=User(6, "bot", True, username="some_bot") if via_bot else None,
+        reply_markup=markup if keyboard else None,
+    )
+    act = AsyncMock()
+    llm = AsyncMock(return_value=spam.Verdict(spam=False, reasoning="fine"))
+    monkeypatch.setattr(spam, "attempt_delete_ban", act)
+    monkeypatch.setattr(spam, "llm_check", llm)
+    monkeypatch.setattr(spam.cfg.spam, "via_bot_forwarded_with_keyboard", enabled)
+
+    not_spam = asyncio.run(spam.check_spam(cast(Bot, AsyncMock()), msg, parse_message(msg)))
+
+    assert not_spam != spam_expected
+    assert llm.await_count == (0 if spam_expected else 1)
+    if spam_expected:
+        assert act.await_args is not None
+        assert act.await_args.args[3].method == "via_bot_keyboard"
+    else:
+        act.assert_not_awaited()

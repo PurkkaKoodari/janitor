@@ -34,6 +34,7 @@ type Method = Literal[
     "forwarded_story",
     "channel_keyboard",
     "channel_cyrillic",
+    "via_bot_keyboard",
     "short",
     "guest_call",
     "unknown",
