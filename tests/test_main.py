@@ -34,6 +34,11 @@ def config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ("threshold = 0.5", "", "llm.threshold: Field required"),
         ("openrouter_key =", "openruter_key =", "llm.openruter_key: Extra inputs"),
         ("admins = [1]", "admins = [", "TOMLDecodeError"),
+        (
+            "threshold = 0.5",
+            'threshold = 0.5\noutput_modality = "decisions"',
+            "reasoning_source must be one of evidence, none when output_modality is decisions",
+        ),
     ],
 )
 def test_invalid_config_described(

@@ -26,10 +26,14 @@ import httpx
 
 import openrouter
 from openrouter.components import (
-    ChatResult,
     ChatFormatJSONSchemaConfig,
     ChatJSONSchemaConfig,
-    Reasoning,
+    ChatRequestReasoning,
+    ChatResult,
+    DecisionsNoulAnswer,
+    DecisionsNoulQuestion,
+    DecisionsV1Response,
+    GenerationResponseData,
 )
 from openrouter.errors import (
     BadRequestResponseErrorData,
@@ -37,7 +41,6 @@ from openrouter.errors import (
     PaymentRequiredResponseError,
     OpenRouterError,
 )
-from openrouter.operations import GetGenerationData
 
 from janitorbot.config import LLMConfig, cfg
 from janitorbot.log import logger
@@ -45,6 +48,11 @@ from janitorbot.models import FailedSample, Sample, SampleMeta, Verdict
 from janitorbot.util import spawn_task
 
 or_client = openrouter.OpenRouter(api_key=cfg.llm.openrouter_key)
+
+type LLMResponse = ChatResult | DecisionsV1Response
+"""
+A response from either API, depending on the output modality of the model.
+"""
 
 type ReportError = Callable[[LLMError], Awaitable[None]]
 """
@@ -64,7 +72,7 @@ OPERATOR_ERRORS = (
 )
 
 
-def _extract_provider(e: Exception, generation: GetGenerationData | None) -> str | None:
+def _extract_provider(e: Exception, generation: GenerationResponseData | None) -> str | None:
     """
     Extract the name of the upstream provider that caused an OpenRouter error, if available: from
     the generation stats of the response if looked up, otherwise from the error.
@@ -90,7 +98,7 @@ GENERATION_STATS_DELAYS = (2, 5, 10, 30, 60)
 GENERATION_STATS_REPORT_TIMEOUT = 15
 
 
-async def _lookup_generation_stats(generation_id: str) -> GetGenerationData | None:
+async def _lookup_generation_stats(generation_id: str) -> GenerationResponseData | None:
     """Look up the stats of a generation, retrying with delays. Return None if not found."""
     for delay in GENERATION_STATS_DELAYS:
         await asyncio.sleep(delay)
@@ -104,18 +112,18 @@ async def _lookup_generation_stats(generation_id: str) -> GetGenerationData | No
 
 
 def _start_stats_lookup(
-    response: ChatResult | None,
-) -> asyncio.Task[GetGenerationData | None] | None:
+    response: LLMResponse | None,
+) -> asyncio.Task[GenerationResponseData | None] | None:
     """Start looking up the generation stats of the response, if any, in the background."""
-    if response is None:
+    if response is None or response.id is None:
         return None
     return spawn_task(_lookup_generation_stats(response.id), "generation stats lookup")
 
 
 def _sample_meta(
     timings: tuple[float, float],
-    response: ChatResult | None,
-    stats: asyncio.Task[GetGenerationData | None] | None,
+    response: LLMResponse | None,
+    stats: asyncio.Task[GenerationResponseData | None] | None,
     provider: str | None = None,
 ) -> SampleMeta:
     """Return the metadata of an LLM call, from its response if any."""
@@ -125,6 +133,15 @@ def _sample_meta(
     if response is None:
         return meta
     try:
+        if isinstance(response, DecisionsV1Response):
+            return replace(
+                meta,
+                generation_id=response.id,
+                model=response.model,
+                provider=provider or response.provider,
+                prompt_tokens=response.usage.input_tokens,
+                completion_tokens=response.usage.output_tokens,
+            )
         usage = response.usage
         details = usage.completion_tokens_details if usage else None
         return replace(
@@ -163,11 +180,36 @@ def _output_schema(llm_cfg: LLMConfig) -> dict[str, Any]:
     }
 
 
-async def llm_api(user_message: str, system_prompt: str, llm_cfg: LLMConfig) -> ChatResult:
+# The key of the only question asked from decision models.
+DECISION_KEY = "spam"
+
+
+async def decisions_api(
+    user_message: str, system_prompt: str, llm_cfg: LLMConfig
+) -> DecisionsV1Response:
     """
-    Call the LLM API with the given user message, system prompt and LLM config, and return the
-    response.
+    Ask a decision model whether the user message is spam, with the system prompt as the
+    instructions, and return the response.
     """
+    return await or_client.decisions.create_async(
+        model=llm_cfg.model,
+        # The models that return evidence only accept conversations, but some others reject them.
+        state=(
+            [{"role": "user", "content": user_message}]
+            if llm_cfg.reasoning_source == "evidence"
+            else user_message
+        ),
+        questions={DECISION_KEY: DecisionsNoulQuestion(type="noul", instructions=system_prompt)},
+    )
+
+
+async def llm_api(user_message: str, system_prompt: str, llm_cfg: LLMConfig) -> LLMResponse:
+    """
+    Call the API for the output modality of the model with the given user message, system prompt
+    and LLM config, and return the response.
+    """
+    if llm_cfg.output_modality == "decisions":
+        return await decisions_api(user_message, system_prompt, llm_cfg)
     return await or_client.chat.send_async(
         model=llm_cfg.model,
         messages=[
@@ -176,7 +218,7 @@ async def llm_api(user_message: str, system_prompt: str, llm_cfg: LLMConfig) -> 
         ],
         max_tokens=3000,
         temperature=llm_cfg.temperature,
-        reasoning=Reasoning(
+        reasoning=ChatRequestReasoning(
             effort=llm_cfg.reasoning_effort,
             summary="auto",
         ),
@@ -191,7 +233,22 @@ async def llm_api(user_message: str, system_prompt: str, llm_cfg: LLMConfig) -> 
     )
 
 
-def _parse_llm_response(response: ChatResult) -> tuple[float, str, int | None]:
+def _parse_decision(response: DecisionsV1Response) -> tuple[float, str, int]:
+    """
+    Parse the response of a decision model and return (probability, reasoning, usage). The
+    reasoning consists of the excerpts of the message cited as evidence, if any.
+    """
+    answer = response.answers[DECISION_KEY]
+    if not isinstance(answer, DecisionsNoulAnswer):
+        # Notably, providers may refuse to answer.
+        raise ValueError(f"Invalid answer type: {answer.type}")
+    # Excerpts from the start of the message include the label of its role.
+    excerpts = [evidence.text.removeprefix("USER: ") for evidence in answer.evidence or []]
+    reasoning = "\n".join(f"Evidence: {excerpt}" for excerpt in excerpts)
+    return answer.noul, reasoning, response.usage.input_tokens + response.usage.output_tokens
+
+
+def _parse_llm_response(response: LLMResponse) -> tuple[float, str, int | None]:
     """
     Parse the LLM response and return (probability, reasoning, usage).
 
@@ -199,6 +256,9 @@ def _parse_llm_response(response: ChatResult) -> tuple[float, str, int | None]:
 
     This should pass for any valid responses.
     """
+    if isinstance(response, DecisionsV1Response):
+        return _parse_decision(response)
+
     content = cast(str, response.choices[0].message.content)
     output = json.loads(content)
     prob = output["prob"]
@@ -251,13 +311,13 @@ class DeferredLLMError(Exception):
 
 
 async def _handle_llm_error(
-    fetch: asyncio.Task[ChatResult],
+    fetch: asyncio.Task[LLMResponse],
     exc: Exception,
     fatal: bool,
     report: ReportError | None,
     llm_cfg: LLMConfig,
     timings: tuple[float, float] | None,
-    stats: asyncio.Task[GetGenerationData | None] | None,
+    stats: asyncio.Task[GenerationResponseData | None] | None,
 ) -> LLMError:
     """
     Handle an LLM error, reporting it to the super admin if configured.
@@ -266,7 +326,7 @@ async def _handle_llm_error(
     responsible for recording the failed sample.
     """
     # The successful response.
-    response: ChatResult | None = None
+    response: LLMResponse | None = None
     # All errors to be reported on this request.
     errors: list[Exception] = []
     # The exception that might be an OpenRouterError with provider info.
@@ -336,6 +396,8 @@ async def _handle_llm_error(
         except TimeoutError:
             logger.info("Generation stats not available in time for the error report")
     provider = _extract_provider(err_response, stats_result)
+    if provider is None and isinstance(response, DecisionsV1Response):
+        provider = response.provider
 
     # Attempt to extract as much useful information as possible from what we have.
     usage = None
@@ -344,18 +406,24 @@ async def _handle_llm_error(
     reasoning = None
     if response is not None:
         try:
-            if response.usage:
-                usage = response.usage.total_tokens
-            if response.choices:
-                first = response.choices[0]
-                reasoning = first.message.reasoning or None
-                finish_reason = first.finish_reason
-                if isinstance(first.message.content, str):
-                    content = first.message.content
-                elif first.message.content is not None:
-                    content = first.message.model_dump_json(
-                        exclude={"reasoning", "reasoning_details"} if reasoning else None
-                    )
+            if isinstance(response, DecisionsV1Response):
+                usage = response.usage.input_tokens + response.usage.output_tokens
+                content = json.dumps(
+                    {key: answer.model_dump() for key, answer in response.answers.items()}
+                )
+            else:
+                if response.usage:
+                    usage = response.usage.total_tokens
+                if response.choices:
+                    first = response.choices[0]
+                    reasoning = first.message.reasoning or None
+                    finish_reason = first.finish_reason
+                    if isinstance(first.message.content, str):
+                        content = first.message.content
+                    elif first.message.content is not None:
+                        content = first.message.model_dump_json(
+                            exclude={"reasoning", "reasoning_details"} if reasoning else None
+                        )
         except Exception:
             logger.warning("Failed to extract info from LLM response", exc_info=True)
 
@@ -388,13 +456,13 @@ async def _handle_llm_error(
 
 
 def _handle_llm_error_async(
-    fetch: asyncio.Task[ChatResult],
+    fetch: asyncio.Task[LLMResponse],
     exc: Exception,
     fatal: bool,
     report: ReportError | None,
     llm_cfg: LLMConfig,
     timings: tuple[float, float] | None,
-    stats: asyncio.Task[GetGenerationData | None] | None,
+    stats: asyncio.Task[GenerationResponseData | None] | None,
 ) -> asyncio.Task[LLMError]:
     """
     Handle an LLM error asynchronously, reporting it to the super admin if configured.
@@ -482,8 +550,8 @@ async def llm_check(
             report_error=report_error,
         )
 
-    # Complain if the provider returned no reasoning.
-    if llm_cfg.report_no_reasoning and not reasoning.strip():
+    # Complain if the provider returned no reasoning, unless none is expected.
+    if llm_cfg.report_no_reasoning and llm_cfg.reasoning_source != "none" and not reasoning.strip():
         exc = ValueError("No reasoning returned by the LLM")
         _handle_llm_error_async(
             task,

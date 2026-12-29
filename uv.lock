@@ -169,7 +169,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.28.1" },
-    { name = "openrouter", specifier = ">=0.9.1" },
+    { name = "openrouter", specifier = ">=1.3.357" },
     { name = "pydantic", specifier = ">=2.13.4" },
     { name = "python-telegram-bot", git = "https://github.com/python-telegram-bot/python-telegram-bot?rev=c8bcd29b9cc3e1a77be97f61ebc31ba3f67b2b8b" },
 ]
@@ -201,7 +201,7 @@ wheels = [
 
 [[package]]
 name = "openrouter"
-version = "0.9.1"
+version = "1.3.357"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpcore" },
@@ -209,9 +209,9 @@ dependencies = [
     { name = "jsonpath-python" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e4/f5/e19b11ea336129b3a801c4d92cf2a4f38ef8b44a2e9600afb4a5e0984c97/openrouter-0.9.1.tar.gz", hash = "sha256:0fe00c3640c2b956a244b75b46feb02c2526cda9187f5d5edfbedca87cc18fab", size = 181894, upload-time = "2026-04-14T16:50:15.937Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f0/cd/a215443354130f1afb2dd254c1773d254fa3e67779ce576e4741ac24dc4b/openrouter-1.3.357.tar.gz", hash = "sha256:8d21b044053aa4042fb5315e4e5385047c3c84feecadb16c43292133c81fef4d", size = 840306, upload-time = "2026-12-28T19:21:07.103Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/12/ec58ea55f463f4455ef4676b1fc487a895a647c5975f5f13529f02727f1e/openrouter-0.9.1-py3-none-any.whl", hash = "sha256:2f1dcaa956778781855f473bad28400cf310ad5626df8747ec888997fbdb6223", size = 396449, upload-time = "2026-04-14T16:50:14.486Z" },
+    { url = "https://files.pythonhosted.org/packages/20/c6/21bf9d11de1a93edf93772b819016f032f3d00ed1ae72ab623e4657adf71/openrouter-1.3.357-py3-none-any.whl", hash = "sha256:10fad4aee561c0489979fa66b7b64b1b65fa87715741402811bb484c772d501f", size = 1812611, upload-time = "2026-12-28T19:21:05.474Z" },
 ]
 
 [[package]]

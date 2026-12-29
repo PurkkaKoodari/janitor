@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from html import escape
 from typing import Literal
 
-from openrouter.operations import GetGenerationData
+from openrouter.components import GenerationResponseData
 from telegram import Bot, EphemeralMessageParameters, Message
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
@@ -80,6 +80,11 @@ from janitorbot.util import spawn_task
 
 # How far back the messages of a guest bot's caller are acted on when the bot sends spam.
 GUEST_CALL_MAX_AGE = 86400
+
+
+def reasoning_line(reasoning: str | None, label: str = "Reasoning") -> str:
+    """Return a labeled line with the reasoning to append to a message, or nothing if empty."""
+    return f"\n{label}: {reasoning}" if reasoning else ""
 
 
 @dataclass(eq=False)
@@ -196,7 +201,7 @@ def record_generation_stats_later(metas: Iterable[SampleMeta]) -> None:
 
 
 async def _record_generation_stats(
-    generation_id: str, stats: asyncio.Task[GetGenerationData | None]
+    generation_id: str, stats: asyncio.Task[GenerationResponseData | None]
 ) -> None:
     """Store the generation stats once looked up, if found."""
     if generation := await stats:
@@ -269,8 +274,8 @@ async def run_a_b_test(
         **source.reply_arguments(target),
         text=f"A/B test verdicts differ:\n"
         f"A: {a_verdict.spam_str}, probability {a_verdict.sample_range}\n"
-        f"B: {b_verdict.spam_str}, probability {b_verdict.sample_range}\n"
-        f"B reasoning: {b_verdict.reasoning}"[:4095],
+        f"B: {b_verdict.spam_str}, probability {b_verdict.sample_range}"
+        f"{reasoning_line(b_verdict.reasoning, "B reasoning")}"[:4095],
     )
 
 
@@ -556,7 +561,7 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
                 await bot.send_message(
                     **source.reply_arguments(target),
                     text=f"Spam probability: {verdict.sample_range}"
-                    f"\nReasoning: {verdict.reasoning}"[:4095],
+                    f"{reasoning_line(verdict.reasoning)}"[:4095],
                 )
 
         if verdict.spam and not verdict.cached:
@@ -574,8 +579,8 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
                 if abs(sample.prob - verdict.prob) >= cfg.llm.outlier_threshold:
                     await bot.send_message(
                         **source.reply_arguments(cfg.admins[0]),
-                        text=f"Outlier in sampling: {sample.prob:.2f} vs median {verdict.prob:.2f}\n"
-                        f"Reasoning: {sample.reasoning}"[:4095],
+                        text=f"Outlier in sampling: {sample.prob:.2f} vs median {verdict.prob:.2f}"
+                        f"{reasoning_line(sample.reasoning)}"[:4095],
                     )
 
         # Run an A/B test in the background if configured. Report to the evaluating admin if

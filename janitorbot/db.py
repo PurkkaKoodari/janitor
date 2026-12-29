@@ -196,6 +196,8 @@ def system_prompt_hash(system_prompt: str, llm_cfg: LLMConfig) -> bytes:
     if llm_cfg.reasoning_source != "trace":
         # Only added when not the default, to keep verdicts cached before the setting existed.
         key = f"reasoning_source={llm_cfg.reasoning_source}\n{key}"
+    if llm_cfg.output_modality != "text":
+        key = f"output_modality={llm_cfg.output_modality}\n{key}"
     return hashlib.blake2b(key.encode(), digest_size=8).digest()
 
 
@@ -271,8 +273,8 @@ def _store_llm_config(check_input: CheckInput) -> None:
             """
             INSERT OR IGNORE INTO llm_configs (
                 system_prompt_hash, model, temperature, reasoning_effort, system_prompt,
-                reasoning_source
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                reasoning_source, output_modality
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 check_input.sp_hash,
@@ -281,6 +283,7 @@ def _store_llm_config(check_input: CheckInput) -> None:
                 check_input.llm_cfg.reasoning_effort,
                 check_input.system_prompt,
                 check_input.llm_cfg.reasoning_source,
+                check_input.llm_cfg.output_modality,
             ],
         )
 

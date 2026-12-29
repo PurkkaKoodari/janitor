@@ -7,7 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
-from openrouter.operations import GetGenerationData
+from openrouter.components import GenerationResponseData
 from pydantic import ValidationError
 from telegram import (
     Bot,
@@ -30,11 +30,11 @@ from janitorbot.names import UserName
 
 
 def test_generation_stats_recorded_when_looked_up() -> None:
-    async def lookup(generation_id: str) -> GetGenerationData | None:
+    async def lookup(generation_id: str) -> GenerationResponseData | None:
         if generation_id == "gen-3":
             return None
         stats = SimpleNamespace(provider_name=f"provider of {generation_id}", total_cost=0.001)
-        return cast(GetGenerationData, stats)
+        return cast(GenerationResponseData, stats)
 
     def meta(generation_id: str) -> SampleMeta:
         task = asyncio.create_task(lookup(generation_id))

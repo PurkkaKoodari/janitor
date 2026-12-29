@@ -22,7 +22,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
-from openrouter.operations import GetGenerationData
+from openrouter.components import GenerationResponseData
 from telegram import ReplyParameters
 
 from janitorbot.names import ChatName, UserName
@@ -58,7 +58,7 @@ class SampleMeta:
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
     finish_reason: str | None = None
-    stats: "asyncio.Task[GetGenerationData | None] | None" = field(default=None, repr=False)
+    stats: "asyncio.Task[GenerationResponseData | None] | None" = field(default=None, repr=False)
     """The lookup of the generation stats, such as the provider and cost, if the call got a
     response. It resolves to None if the stats can't be looked up."""
 

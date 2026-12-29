@@ -192,19 +192,29 @@ def test_migrate_is_idempotent() -> None:
     assert {table: rows(db, f"SELECT * FROM {table}") for table in NEW_TABLES} == before
 
 
-def test_migrate_from_version_1() -> None:
+@pytest.mark.parametrize(
+    ("version", "added_columns", "reasoning_source"),
+    [(1, ["reasoning_source", "output_modality"], "trace"), (2, ["output_modality"], "output")],
+)
+def test_migrate_from_older_version(
+    version: int, added_columns: list[str], reasoning_source: str
+) -> None:
     fresh = sqlite3.connect(":memory:")
     migrate(fresh, CHANNEL, [SOURCE_1], 0.5)
     db = sqlite3.connect(":memory:")
     migrate(db, CHANNEL, [SOURCE_1], 0.5)
-    db.execute("ALTER TABLE llm_configs DROP COLUMN reasoning_source")
-    db.execute("INSERT INTO llm_configs VALUES (?, 'model', 0.5, 'medium', 'prompt')", [SP_HASH])
-    db.execute("PRAGMA user_version = 1")
+    for column in added_columns:
+        db.execute(f"ALTER TABLE llm_configs DROP COLUMN {column}")
+    values = [SP_HASH, "model", 0.5, "medium", "prompt"]
+    if version >= 2:
+        values.append(reasoning_source)
+    db.execute(f"INSERT INTO llm_configs VALUES ({', '.join('?' * len(values))})", values)
+    db.execute(f"PRAGMA user_version = {version}")
     db.commit()
     migrate(db, CHANNEL, [SOURCE_1], 0.5)
     assert rows(db, "PRAGMA user_version") == [(SCHEMA_VERSION,)]
     assert rows(db, "SELECT * FROM llm_configs") == [
-        (SP_HASH, "model", 0.5, "medium", "prompt", "trace")
+        (SP_HASH, "model", 0.5, "medium", "prompt", reasoning_source, "text")
     ]
     columns = "PRAGMA table_info(llm_configs)"
     assert rows(db, columns) == rows(fresh, columns)

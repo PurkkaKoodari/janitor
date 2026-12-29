@@ -19,9 +19,9 @@
 
 import re, tomllib
 from functools import cached_property
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from openrouter.components import Effort
+from openrouter.components import ReasoningEffort
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -29,6 +29,7 @@ from pydantic import (
     PlainValidator,
     computed_field,
     field_validator,
+    model_validator,
 )
 
 from janitorbot.log import logger
@@ -49,9 +50,17 @@ class Rule(StrictModel):
 
 
 Mode = Literal["test", "delete", "ban"]
-# Where the reasoning for LLM verdicts comes from: the model's native reasoning trace, or a field
-# requested in its JSON output.
-ReasoningSource = Literal["trace", "output"]
+# What the model outputs, which determines the API used: text through chat completions, or typed
+# answers through the Decisions API.
+OutputModality = Literal["text", "decisions"]
+# Where the reasoning for LLM verdicts comes from: the model's native reasoning trace, a field
+# requested in its JSON output, the excerpts a decision model cites, or nowhere.
+ReasoningSource = Literal["trace", "output", "evidence", "none"]
+# The reasoning sources available for each output modality.
+REASONING_SOURCES: dict[OutputModality, tuple[ReasoningSource, ...]] = {
+    "text": ("trace", "output", "none"),
+    "decisions": ("evidence", "none"),
+}
 
 
 class ChatsConfig(StrictModel):
@@ -115,8 +124,9 @@ class ABTestConfig(StrictModel):
     spam_sample_rate: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0
     nonspam_sample_rate: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0
     model: SameAsA | str = False
+    output_modality: SameAsA | OutputModality = False
     temperature: SameAsA | float = False
-    reasoning_effort: SameAsA | Effort = False
+    reasoning_effort: SameAsA | ReasoningEffort = False
     reasoning_source: SameAsA | ReasoningSource = False
     system_prompt: SameAsA | str = False
     threshold: SameAsA | float = False
@@ -127,8 +137,9 @@ class ABTestConfig(StrictModel):
 class LLMConfig(StrictModel):
     openrouter_key: str
     model: str
+    output_modality: OutputModality = "text"
     temperature: float = 0.5
-    reasoning_effort: Effort = "medium"
+    reasoning_effort: ReasoningEffort = "medium"
     reasoning_source: ReasoningSource = "trace"
     timeout: float = 15.0
     retry_delay: float = 1.0
@@ -157,6 +168,20 @@ class LLMConfig(StrictModel):
     def purposes_has_default(cls, v: dict[str, str]) -> dict[str, str]:
         assert "default" in v, "llm.chat_purposes must have a 'default' key"
         return v
+
+    @model_validator(mode="after")
+    def reasoning_source_available(self) -> Self:
+        """Check that the reasoning sources of both A and B exist for their output modalities."""
+        for name, config in (("", self), ("a_b_test: ", self.a_b_test_config())):
+            if config is None:
+                continue
+            available = REASONING_SOURCES[config.output_modality]
+            if config.reasoning_source not in available:
+                raise ValueError(
+                    f"{name}reasoning_source must be one of {', '.join(available)} "
+                    f"when output_modality is {config.output_modality}"
+                )
+        return self
 
     def a_b_test_config(self) -> "LLMConfig | None":
         """

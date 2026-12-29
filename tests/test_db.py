@@ -178,6 +178,20 @@ class TestChecks:
         D.cursor.execute("SELECT system_prompt_hash, reasoning_source FROM llm_configs")
         assert D.cursor.fetchall() == [(output_hash, "output")]
 
+    def test_output_modality_is_part_of_llm_config(self) -> None:
+        decisions_cfg = cfg.llm.model_copy(
+            update={"output_modality": "decisions", "reasoning_source": "none"}
+        )
+        none_cfg = cfg.llm.model_copy(update={"reasoning_source": "none"})
+        prompt = "Purpose: testing"
+        decisions_hash = D.system_prompt_hash(prompt, decisions_cfg)
+        assert decisions_hash != D.system_prompt_hash(prompt, none_cfg)
+
+        check_input = replace(llm_input(), sp_hash=decisions_hash, llm_cfg=decisions_cfg)
+        D.record_check(source(1), llm_verdict(0.1), check_input)
+        D.cursor.execute("SELECT reasoning_source, output_modality FROM llm_configs")
+        assert D.cursor.fetchall() == [("none", "decisions")]
+
 
 class TestCache:
     def test_cached_verdict_is_median_of_originals(self) -> None:

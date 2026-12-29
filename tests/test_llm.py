@@ -7,7 +7,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from openrouter.components import ChatResult
+from openrouter.components import ChatResult, DecisionsV1Response
+from pydantic import ValidationError
 
 from janitorbot import llm, util
 from janitorbot.config import ABTestConfig, LLMConfig, cfg
@@ -355,3 +356,127 @@ def test_a_b_test_reasoning_source() -> None:
     a_b_test = ABTestConfig(reasoning_source="trace")
     b_cfg = llm_cfg.model_copy(update={"a_b_test": a_b_test}).a_b_test_config()
     assert b_cfg is not None and b_cfg.reasoning_source == "trace"
+
+
+def test_no_reasoning_expected(api: list[str]) -> None:
+    api.append('{"prob": 0.1, "x": "no reasoning"}')
+    errors: list[LLMError] = []
+    check(errors, llm_cfg=LLM_CFG.model_copy(update={"reasoning_source": "none"}))
+    assert errors == []
+
+
+DECISIONS_CFG = LLM_CFG.model_copy(
+    update={"output_modality": "decisions", "reasoning_source": "none"}
+)
+EVIDENCE_CFG = DECISIONS_CFG.model_copy(update={"reasoning_source": "evidence"})
+
+
+def evidence(text: str) -> dict[str, Any]:
+    """Return an evidence excerpt as in a decisions response."""
+    return {"start": 0, "end": 1, "text": text, "score": 0.9, "sources": []}
+
+
+@pytest.fixture
+def decisions(api: list[str], monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], list[Any]]:
+    """
+    Replace the Decisions API with one answering each call with the next queued answer. Return the
+    queue and the list where the arguments of each call are added.
+    """
+    answers: list[Any] = []
+    requests: list[Any] = []
+
+    async def fake_create(**kwargs: Any) -> DecisionsV1Response:
+        requests.append(kwargs)
+        return DecisionsV1Response.model_validate(
+            {
+                "id": f"gen-dec-{len(requests)}",
+                "model": "test/decider-served",
+                "provider": "Decider",
+                "answers": {"spam": answers.pop(0)},
+                "usage": {"input_tokens": 100, "output_tokens": 2},
+            }
+        )
+
+    # Undo the replacement of llm_api by the api fixture, whose generation stats are still used.
+    monkeypatch.setattr(llm, "llm_api", REAL_LLM_API)
+    monkeypatch.setattr(llm.or_client.decisions, "create_async", fake_create)
+    return answers, requests
+
+
+REAL_LLM_API = llm.llm_api
+
+
+def test_decision(decisions: tuple[list[Any], list[Any]]) -> None:
+    answers, requests = decisions
+    answers.append({"type": "noul", "noul": 0.1})
+    errors: list[LLMError] = []
+    recorded: Recorded = []
+    verdict = check(errors, llm_cfg=DECISIONS_CFG, recorded=recorded)
+    assert errors == []
+    assert (verdict.prob, verdict.reasoning) == (0.1, "")
+    ((_, _, meta),) = recorded
+    assert (meta.generation_id, meta.model, meta.provider) == (
+        "gen-dec-1",
+        "test/decider-served",
+        "Decider",
+    )
+    assert (meta.prompt_tokens, meta.completion_tokens) == (100, 2)
+    (request,) = requests
+    assert (request["model"], request["state"]) == ("test/model", "message")
+    assert request["questions"]["spam"].instructions == "prompt"
+
+
+def test_decision_evidence(decisions: tuple[list[Any], list[Any]]) -> None:
+    answers, requests = decisions
+    excerpts = [evidence("USER: Hi all"), evidence("Buy crypto")]
+    answers.append({"type": "noul", "noul": 0.1, "evidence": excerpts})
+    errors: list[LLMError] = []
+    verdict = check(errors, llm_cfg=EVIDENCE_CFG)
+    assert errors == []
+    assert verdict.reasoning == "Evidence: Hi all\nEvidence: Buy crypto"
+    assert requests[0]["state"] == [{"role": "user", "content": "message"}]
+
+
+def test_missing_decision_evidence_is_reported(decisions: tuple[list[Any], list[Any]]) -> None:
+    answers, _ = decisions
+    answers.append({"type": "noul", "noul": 0.1})
+    errors: list[LLMError] = []
+    check(errors, llm_cfg=EVIDENCE_CFG)
+    (error,) = errors
+    assert "No reasoning returned" in str(error)
+    assert error.failed_sample is None
+
+
+def test_refused_decision_is_retried(decisions: tuple[list[Any], list[Any]]) -> None:
+    answers, _ = decisions
+    answers.extend([{"type": "refusal"}, {"type": "noul", "noul": 0.2}])
+    errors: list[LLMError] = []
+    verdict = check(errors, llm_cfg=DECISIONS_CFG)
+    assert verdict.prob == 0.2
+    (error,) = errors
+    assert error.usage == 102
+    assert error.content is not None and "refusal" in error.content
+    assert error.failed_sample is not None
+    assert error.failed_sample.error == "ValueError: Invalid answer type: refusal"
+    assert error.failed_sample.meta.generation_id == "gen-dec-1"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "valid"),
+    [
+        ({"output_modality": "decisions"}, False),
+        ({"output_modality": "decisions", "reasoning_source": "output"}, False),
+        ({"output_modality": "decisions", "reasoning_source": "evidence"}, True),
+        ({"output_modality": "decisions", "reasoning_source": "none"}, True),
+        ({"reasoning_source": "evidence"}, False),
+        ({"reasoning_source": "none"}, True),
+    ],
+)
+def test_reasoning_source_must_match_modality(overrides: dict[str, str], valid: bool) -> None:
+    base = LLM_CFG.model_dump()
+    for config in (base | overrides, base | {"a_b_test": overrides}):
+        if valid:
+            LLMConfig.model_validate(config)
+        else:
+            with pytest.raises(ValidationError, match="reasoning_source must be one of"):
+                LLMConfig.model_validate(config)

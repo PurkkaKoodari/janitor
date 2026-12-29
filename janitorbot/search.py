@@ -32,7 +32,7 @@ from janitorbot.db import (
 )
 from janitorbot.messages import ParsedMessage
 from janitorbot.names import fetch_chat_name, fetch_user_name
-from janitorbot.spam import prepare_llm_content
+from janitorbot.spam import prepare_llm_content, reasoning_line
 
 
 def _format_time(timestamp: int) -> str:
@@ -132,8 +132,8 @@ async def describe_check(bot: Bot, check: RecordedCheck, nested: bool = False) -
         text = f"{name}: spam probability {sample.prob:.2f}"
         if sample.origin_check_id is not None:
             text += " (reused from an earlier check)"
-        elif sample.reasoning is not None:
-            text += f"\nReasoning: {sample.reasoning}"
+        else:
+            text += reasoning_line(sample.reasoning)
         parts.append(text)
 
     return parts

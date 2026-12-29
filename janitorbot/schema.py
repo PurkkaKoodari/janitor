@@ -24,7 +24,7 @@ from typing import TypedDict
 
 from janitorbot.log import logger
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 INTERRUPTED_REASONING = "Interrupted by restart"
 
@@ -81,7 +81,8 @@ CREATE TABLE llm_configs (
     temperature REAL,
     reasoning_effort TEXT,
     system_prompt TEXT NOT NULL,
-    reasoning_source TEXT NOT NULL DEFAULT 'trace'
+    reasoning_source TEXT NOT NULL DEFAULT 'trace',
+    output_modality TEXT NOT NULL DEFAULT 'text'
 );
 
 CREATE TABLE samples (
@@ -513,6 +514,13 @@ def _migrate_v1(cursor: sqlite3.Cursor) -> None:
     )
 
 
+def _migrate_v2(cursor: sqlite3.Cursor) -> None:
+    """Migrate version 2 to 3: record the output modality, which was always text."""
+    cursor.execute(
+        "ALTER TABLE llm_configs ADD COLUMN output_modality TEXT NOT NULL DEFAULT 'text'"
+    )
+
+
 def migrate(
     db: sqlite3.Connection, channel: int, source_chats: list[int], a_b_threshold: float
 ) -> None:
@@ -539,8 +547,11 @@ def migrate(
         if version == 0:
             # Creates the current schema directly.
             _migrate_legacy(cursor, channel, source_chats, a_b_threshold)
-        elif version == 1:
-            _migrate_v1(cursor)
+        else:
+            if version < 2:
+                _migrate_v1(cursor)
+            if version < 3:
+                _migrate_v2(cursor)
         cursor.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         cursor.execute("PRAGMA foreign_key_check")
         if violations := cursor.fetchall():
