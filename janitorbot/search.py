@@ -61,7 +61,7 @@ def _describe_actions(check: RecordedCheck) -> list[str]:
             if action.result in others:
                 others[action.result] += 1
             continue
-        if action.kind == "report" and action.result == "skipped":
+        if action.kind == "report" and action.result != "failed":
             continue
         if action.result == "done":
             if action.kind == "ban" and action.user_id == check.caller_id:
