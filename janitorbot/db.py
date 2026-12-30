@@ -775,26 +775,29 @@ def find_mirrored_checks(channel_id: int, channel_message_id: int) -> list[Recor
     return _select_checks("c.chat_id = ? AND c.message_id = ?", [mirror.chat_id, mirror.message_id])
 
 
-def latest_uncached_check(
-    *, c_hash: bytes, text_only: bool = False, llm_only: bool = True
+def latest_check(
+    *, c_hash: bytes, text_only: bool = False, llm_only: bool = True, a_b_test: bool = False
 ) -> RecordedCheck | None:
     """
-    Return the latest check that is not a cached verdict, of either the LLM user message hash or
-    the text hash. Unless llm_only, checks with a non-LLM verdict or that failed also match.
+    Return the latest primary or resample check, or the latest A/B test check if a_b_test, of
+    either the LLM user message hash or the text hash. Cached verdicts are only returned if there
+    are no others, e.g. if the samples are from an A/B test whose config has since been taken into
+    use. Unless llm_only, checks with a non-LLM verdict or that failed also match.
     """
     hash_column = "text_hash" if text_only else "content_hash"
-    method = "method = 'llm'" if llm_only else "method IS NOT 'cached'"
+    kind = "kind = 'a_b_test'" if a_b_test else "kind != 'a_b_test'"
+    method = "AND method IN ('llm', 'cached')" if llm_only else ""
     cursor.execute(
         f"""
-        SELECT MAX(check_id) FROM checks
-        WHERE {hash_column} = ? AND status != 'pending' AND {method}
+        SELECT check_id FROM checks
+        WHERE {hash_column} = ? AND status != 'pending' AND {kind} {method}
+        ORDER BY method IS 'cached', check_id DESC
+        LIMIT 1
         """,
         [c_hash],
     )
-    (check_id,) = cursor.fetchone()
-    if check_id is None:
-        return None
-    return checks_by_id([check_id])[0]
+    row = cursor.fetchone()
+    return checks_by_id(row)[0] if row else None
 
 
 def missed_spam_candidates(c_hash: bytes, since: int, min_samples: int) -> list[RecordedCheck]:

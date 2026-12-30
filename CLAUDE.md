@@ -51,6 +51,7 @@ The bot logic lives in the `janitorbot/` package, split into focused modules. Co
 - `janitorbot/names.py` — `ChatName` / `UserName` display names and their fetch helpers
 - `janitorbot/channel.py` — bulk message deletion, channel mirror deletion, and `forward_to_channel` / `edit_in_channel`: forwarding source messages (and edits) to the channel, only after spam checks pass
 - `janitorbot/state.py` — in-memory per-user state stored in PTB user data, such as pending admin commands waiting for the admin's next message
+- `janitorbot/describe.py` — formatting of LLM samples and verdicts for admins, shared by evaluations and searches
 - `janitorbot/spam.py` — spam detection and delete/ban actions
 - `janitorbot/commands.py` — Telegram command and callback-query handlers
 - `janitorbot/search.py` — admin DM lookups of recorded reasonings: forwarded messages (falling back to simulation if unmatched) and `/search` messages
@@ -81,7 +82,7 @@ The bot logic lives in the `janitorbot/` package, split into focused modules. Co
    - If `llm.output_modality` is `decisions`, OpenRouter's Decisions API is called instead, asking a single yes/no question with the system prompt as its instructions
    - If `prob >= threshold`, calls `attempt_delete_ban`
    - If a fresh LLM verdict is spam, recent earlier copies in moderated chats that a single LLM sample or a cached verdict cleared are resampled in the background, once per system prompt (`resample_missed_spam`)
-   - If `[llm.a_b_test]` overrides are set (`LLMConfig.a_b_test_config()`), the message is re-checked in the background with the B config and differing verdicts are reported
+   - If `[llm.a_b_test]` overrides are set (`LLMConfig.a_b_test_config()`), the message is re-checked in the background with the B config and differing verdicts are reported (all results for admin evaluations)
 3. **Channel forwarding** (`forward_to_channel`, called by `process_message` once spam checks pass): ignore rules → length heuristics → copies to channel with "See message" / "Delete this" buttons
 4. The `mirrors` table maps channel messages to their source messages, enabling reply threading and self-deletion
 

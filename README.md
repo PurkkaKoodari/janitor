@@ -134,7 +134,7 @@ The bot replies with the most recent check of a message with the same text. A `/
 
 ### Simulating a message
 
-Any other message you send to the bot privately is checked as if it had been posted in a group, but nothing is deleted. The bot replies with the verdict and reasoning, even with `quiet = true`.
+Any other message you send to the bot privately is checked as if it had been posted in a group, but nothing is deleted. The bot replies with the verdict and reasoning, even with `quiet = true`. All multisamples and A/B test results are included.
 
 Messages shorter than `llm.min_length` aren't sent to the AI at all, and messages matching `spam.*` rules are flagged as spam without asking the AI.
 

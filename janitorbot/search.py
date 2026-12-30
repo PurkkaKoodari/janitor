@@ -27,12 +27,13 @@ from janitorbot.db import (
     find_checks,
     find_mirror,
     find_mirrored_checks,
-    latest_uncached_check,
+    latest_check,
     text_hash,
 )
+from janitorbot.describe import describe_sample, pack_parts
 from janitorbot.messages import ParsedMessage
 from janitorbot.names import fetch_chat_name, fetch_user_name
-from janitorbot.spam import prepare_llm_content, reasoning_line
+from janitorbot.spam import prepare_llm_content
 
 
 def _format_time(timestamp: int) -> str:
@@ -125,16 +126,16 @@ async def describe_check(bot: Bot, check: RecordedCheck, nested: bool = False) -
         parts[0] += f"\n{label} not available."
 
     for index, sample in enumerate(check.samples, 1):
-        name = f"Sample {index}/{len(check.samples)}" if len(check.samples) > 1 else "Sample"
-        if sample.prob is None:
-            parts.append(f"{name} failed: {sample.error}")
-            continue
-        text = f"{name}: spam probability {sample.prob:.2f}"
-        if sample.origin_check_id is not None:
-            text += " (reused from an earlier check)"
-        else:
-            text += reasoning_line(sample.reasoning)
-        parts.append(text)
+        parts.append(
+            describe_sample(
+                index,
+                len(check.samples),
+                prob=sample.prob,
+                reasoning=sample.reasoning,
+                error=sample.error,
+                reused=sample.origin_check_id is not None,
+            )
+        )
 
     return parts
 
@@ -143,8 +144,8 @@ async def reply_checks(bot: Bot, msg: Message, checks: list[RecordedCheck]) -> N
     """
     Reply with the description of each check as separate messages.
 
-    Cached verdicts are dropped if their message also has an uncached LLM verdict,
-    otherwise described with their original.
+    Cached verdicts are dropped if their message also has an uncached LLM verdict (besides A/B
+    tests), otherwise described with their original.
     """
     messages_with_useful_checks = set(
         (check.chat_id, check.message_id)
@@ -152,19 +153,21 @@ async def reply_checks(bot: Bot, msg: Message, checks: list[RecordedCheck]) -> N
         if any(sample.prob is not None for sample in check.samples)
         and not check.purged
         and not check.cached
+        and check.kind != "a_b_test"
     )
-    replies: list[str] = []
+    parts: list[str] = []
     for check in checks:
         if check.cached and (check.chat_id, check.message_id) in messages_with_useful_checks:
             continue
-        parts = await describe_check(bot, check)
-        for part in parts:
-            if not replies or len(replies[-1]) + 2 + len(part) > 4095:
-                replies.append(part[:4095])
-            else:
-                replies[-1] += f"\n\n{part}"
-    for reply in replies:
+        parts.extend(await describe_check(bot, check))
+    for reply in pack_parts(parts):
         await msg.reply_text(reply)
+
+
+def with_a_b_test(check: RecordedCheck) -> list[RecordedCheck]:
+    """Return the check, followed by the latest A/B test of the same content, if any."""
+    a_b_test = latest_check(c_hash=check.c_hash, a_b_test=True) if check.c_hash else None
+    return [check, a_b_test] if a_b_test else [check]
 
 
 async def search_forwarded(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
@@ -204,9 +207,9 @@ async def search_forwarded(bot: Bot, msg: Message, parsed: ParsedMessage) -> boo
     if not checks:
         # No match with timestamp. Try with just the content hash, which may match a different message,
         # but still produces a "search" result rather than a simulation.
-        check = latest_uncached_check(c_hash=c_hash)
+        check = latest_check(c_hash=c_hash)
         if check:
-            checks = [check]
+            checks = with_a_b_test(check)
             await msg.reply_text(
                 "Original spam check not found, showing latest message with the same content."
             )
@@ -220,22 +223,22 @@ async def search_forwarded(bot: Bot, msg: Message, parsed: ParsedMessage) -> boo
 
 async def search_text(bot: Bot, msg: Message, parsed: ParsedMessage) -> None:
     """
-    Reply to a ``/search`` message with the latest uncached LLM check of the same content, or of
-    the same text if the attachments differ, or failing that, the latest non-LLM verdict of the
-    same text.
+    Reply to a ``/search`` message with the latest LLM check of the same content, or of the same
+    text if the attachments differ, or failing that, the latest non-LLM verdict of the same text.
+    The latest A/B test of the found check's content is also included.
     """
     c_hash = (await prepare_llm_content(parsed)).c_hash
-    check = latest_uncached_check(c_hash=c_hash)
+    check = latest_check(c_hash=c_hash)
     if check is None and parsed.text.strip():
         # No match with the same attachments, but perhaps the query is missing some or
         # a link description changed.
         t_hash = text_hash(parsed.text)
-        check = latest_uncached_check(c_hash=t_hash, text_only=True)
+        check = latest_check(c_hash=t_hash, text_only=True)
         if check is None:
             # No LLM verdict, but the message may have been handled without the LLM.
             # If so, it will have no c_hash stored (as creating it may require fetching attachments).
-            check = latest_uncached_check(c_hash=t_hash, text_only=True, llm_only=False)
+            check = latest_check(c_hash=t_hash, text_only=True, llm_only=False)
     if check is None:
         await msg.reply_text("No matching spam checks found.")
         return
-    await reply_checks(bot, msg, [check])
+    await reply_checks(bot, msg, with_a_b_test(check))

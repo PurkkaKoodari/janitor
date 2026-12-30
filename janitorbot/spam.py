@@ -59,6 +59,12 @@ from janitorbot.db import (
     text_hash,
     user_message_ids,
 )
+from janitorbot.describe import (
+    describe_probability,
+    describe_samples,
+    pack_parts,
+    reasoning_line,
+)
 from janitorbot.llm import (
     DeferredLLMError,
     LLMError,
@@ -80,11 +86,6 @@ from janitorbot.util import spawn_task
 
 # How far back the messages of a guest bot's caller are acted on when the bot sends spam.
 GUEST_CALL_MAX_AGE = 86400
-
-
-def reasoning_line(reasoning: str | None, label: str = "Reasoning") -> str:
-    """Return a labeled line with the reasoning to append to a message, or nothing if empty."""
-    return f"\n{label}: {reasoning}" if reasoning else ""
 
 
 @dataclass(eq=False)
@@ -193,6 +194,28 @@ def record_llm_error(source: MessageSource, error: LLMError) -> None:
     record_failed_call(source.check_id, error.failed_sample)
 
 
+def error_reporter(bot: Bot, source: MessageSource, is_evaluation: bool, prefix: str = ""):
+
+    async def report_error(error: LLMError) -> None:
+        record_llm_error(source, error)
+        # Report to the super admin if configured.
+        reported_to = None
+        if error.should_report and not cfg.quiet:
+            reported_to = cfg.admins[0]
+            await bot.send_message(
+                **source.reply_arguments(cfg.admins[0]),
+                text=f"{prefix}{error}"[:4095],
+            )
+        # Always report fatal errors in evaluations to the evaluating admin.
+        if error.fatal and is_evaluation and source.sender_id != reported_to:
+            await bot.send_message(
+                **source.reply_arguments(source.sender_id),
+                text=f"{prefix}{error}"[:4095],
+            )
+
+    return report_error
+
+
 def record_generation_stats_later(metas: Iterable[SampleMeta]) -> None:
     """Store the generation stats of the LLM calls once their lookups complete."""
     for meta in metas:
@@ -215,18 +238,20 @@ async def run_a_b_test(
     b_cfg: LLMConfig,
     a_verdict: Verdict,
     reevaluate: bool,
-    target: int,
+    is_evaluation: bool,
 ) -> None:
     """
-    Check the message with the B side LLM config, reusing cached verdicts like the A side, and
-    report to the target if the verdict differs from the A side verdict.
+    Check the message with the B side LLM config, reusing cached verdicts like the A side.
+
+    For evaluations, always reply to the evaluating admin with the verdict and all samples.
+    Otherwise, report to the super admin if the verdict differs from the A side verdict.
     """
 
     b_verdict = (
         None if reevaluate else cached_verdict(content.sp_hash, content.c_hash, b_cfg.threshold)
     )
 
-    if a_verdict.cached and b_verdict:
+    if a_verdict.cached and b_verdict and not is_evaluation:
         # Both verdicts come from earlier checks, so this is likely a repeat of an earlier report.
         logger.info("Both verdicts of A/B test verdict cached, not reporting")
         return
@@ -236,15 +261,6 @@ async def run_a_b_test(
         logger.info("LLM checking message with A/B test config...")
         b_source = replace(source, check_id=start_check(source, "a_b_test"))
 
-        async def report_error(error: LLMError) -> None:
-            record_llm_error(b_source, error)
-            # Report to the super admin if configured.
-            if error.should_report and not cfg.quiet:
-                await bot.send_message(
-                    **source.reply_arguments(cfg.admins[0]),
-                    text=f"A/B test: {error}"[:4095],
-                )
-
         try:
             with message_logging(source.chat_id, source.message_id, extra="a_b_test"):
                 b_verdict = await llm_check(
@@ -252,7 +268,9 @@ async def run_a_b_test(
                     content.system_prompt,
                     llm_cfg=b_cfg,
                     record_sample=sample_recorder(b_source, content),
-                    report_error=report_error,
+                    report_error=error_reporter(
+                        bot, b_source, is_evaluation=is_evaluation, prefix="Error in A/B test: "
+                    ),
                 )
         except DeferredLLMError as error:
             # Will be reported to the monitor asynchronously by report_error.
@@ -267,16 +285,23 @@ async def run_a_b_test(
         b_verdict.prob,
         b_verdict.spam_str,
     )
-    if b_verdict.spam == a_verdict.spam:
+    if b_verdict.spam == a_verdict.spam and not is_evaluation:
         return
 
-    await bot.send_message(
-        **source.reply_arguments(target),
-        text=f"A/B test verdicts differ:\n"
-        f"A: {a_verdict.spam_str}, probability {a_verdict.sample_range}\n"
-        f"B: {b_verdict.spam_str}, probability {b_verdict.sample_range}"
-        f"{reasoning_line(b_verdict.reasoning, "B reasoning")}"[:4095],
+    summary = (
+        f"A/B test verdicts {"agree" if b_verdict.spam == a_verdict.spam else "differ"}:\n"
+        f"A: {a_verdict.spam_str}, probability {describe_probability(a_verdict)}\n"
+        f"B: {b_verdict.spam_str}, probability {describe_probability(b_verdict)}"
     )
+    if is_evaluation:
+        # The A side samples were already sent with its verdict.
+        for text in pack_parts([f"{summary}\n\nB samples:", *describe_samples(b_verdict)]):
+            await bot.send_message(**source.reply_arguments(source.sender_id), text=text)
+    else:
+        await bot.send_message(
+            **source.reply_arguments(cfg.admins[0]),
+            text=f"{summary}{reasoning_line(b_verdict.reasoning, "B reasoning")}"[:4095],
+        )
 
 
 # Check IDs of earlier messages currently being resampled, to avoid resampling them concurrently.
@@ -339,15 +364,6 @@ async def resample_group(bot: Bot, content: LLMInput, checks: list[RecordedCheck
     first = replace(checks[0].source, check_id=start_check(checks[0].source, "resample"))
     sources = [first, *(check.source for check in checks[1:])]
 
-    async def report_error(error: LLMError) -> None:
-        record_llm_error(first, error)
-        # Report to the super admin if configured.
-        if error.should_report and not cfg.quiet:
-            await bot.send_message(
-                **first.reply_arguments(cfg.admins[0]),
-                text=f"Error in resampling: {error}"[:4095],
-            )
-
     with message_logging(first.chat_id, first.message_id, extra="resample"):
         recorded = cached_verdict(content.sp_hash, content.c_hash, cfg.llm.threshold)
         logger.info(
@@ -362,7 +378,9 @@ async def resample_group(bot: Bot, content: LLMInput, checks: list[RecordedCheck
                 recorded,
                 cfg.llm.multisample_count,
                 record_sample=sample_recorder(first, content),
-                report_error=report_error,
+                report_error=error_reporter(
+                    bot, first, is_evaluation=False, prefix="Error resampling message: "
+                ),
             )
         except DeferredLLMError as error:
             # Will be reported to the monitor asynchronously by report_error.
@@ -554,12 +572,15 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
             # Store the verdict; attempt_delete_ban stores spam verdicts. A message already acted
             # on as spam (e.g. as a guest bot call) must not be forwarded.
             already_spam = record_checked_message(source, prepared, verdict).already_spam
-            if is_evaluation or cfg.debug:
-                # Not spam, but still send the reasoning to the admin(s) for debugging/evaluation.
-                # Reply to the sender if in DMs, otherwise send to the super admin.
-                target = source.sender_id if is_evaluation else cfg.admins[0]
+            # Not spam, but still send the reasoning to the admin(s) for debugging/evaluation.
+            if is_evaluation:
+                # Reply to the evaluating admin with all samples.
+                summary = f"Spam probability: {describe_probability(verdict)}"
+                for text in pack_parts([summary, *describe_samples(verdict)]):
+                    await bot.send_message(**source.reply_arguments(chat_id), text=text)
+            elif cfg.debug:
                 await bot.send_message(
-                    **source.reply_arguments(target),
+                    **source.reply_arguments(cfg.admins[0]),
                     text=f"Spam probability: {verdict.sample_range}"
                     f"{reasoning_line(verdict.reasoning)}"[:4095],
                 )
@@ -583,8 +604,7 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
                         f"{reasoning_line(sample.reasoning)}"[:4095],
                     )
 
-        # Run an A/B test in the background if configured. Report to the evaluating admin if
-        # this is an evaluation, otherwise to the super admin.
+        # Run an A/B test in the background if configured.
         if a_b_llm_cfg := cfg.llm.a_b_test_config():
             sample_rate = (
                 cfg.llm.a_b_test.spam_sample_rate
@@ -600,7 +620,7 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
                         a_b_llm_cfg,
                         a_verdict=verdict,
                         reevaluate=parsed.reevaluate,
-                        target=source.sender_id if is_evaluation else cfg.admins[0],
+                        is_evaluation=is_evaluation,
                     ),
                     "A/B test",
                 )
@@ -811,18 +831,20 @@ async def attempt_delete_ban(
         if kind == "resample":
             parts.append("Reevaluated after a similar message was flagged as spam")
         if verdict.samples:
-            parts.append(f"Spam probability: {verdict.sample_range}")
+            parts.append(f"Spam probability: {describe_probability(verdict)}")
         if no_delete:
             parts.append(no_delete)
         if no_ban:
             parts.append(no_ban)
-        if verdict.reasoning:
+        # Evaluations show all samples, others only the median sample's reasoning.
+        samples = describe_samples(verdict) if is_admin_dm else []
+        if verdict.reasoning and not samples:
             parts.append(f"Reasoning: {verdict.reasoning}")
-        report = await bot.send_message(
-            chat_id=monitor,
-            reply_to_message_id=reply_to,
-            text="\n".join(parts)[:4095],
-        )
+
+        report_messages = [
+            await bot.send_message(chat_id=monitor, reply_to_message_id=reply_to, text=text)
+            for text in pack_parts(["\n".join(parts), *samples])
+        ]
         record_action(
             "report",
             "done",
@@ -831,7 +853,7 @@ async def attempt_delete_ban(
             check_id=check_id,
             detail="forwarded" if forwarded else None,
             report_chat_id=monitor,
-            report_message_id=report.message_id,
+            report_message_id=report_messages[0].message_id,
         )
 
     if caller_id is not None:

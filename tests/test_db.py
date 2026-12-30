@@ -343,18 +343,36 @@ class TestSearch:
             4
         ]
 
-    def test_latest_uncached_check(self) -> None:
+    def test_latest_check(self) -> None:
         c_hash = D.content_hash("hello")
-        assert D.latest_uncached_check(c_hash=c_hash) is None
+        assert D.latest_check(c_hash=c_hash) is None
         first = record(source(1), llm_verdict(0.1))
         cached = cached_verdict()
         assert cached is not None
         record(source(2), cached)
         rule = record(source(3), rule_verdict(True), D.CheckInput(c_hash=c_hash))
-        latest = D.latest_uncached_check(c_hash=c_hash)
+        latest = D.latest_check(c_hash=c_hash)
         assert latest is not None and latest.check_id == first.check_id
-        latest = D.latest_uncached_check(c_hash=c_hash, llm_only=False)
+        latest = D.latest_check(c_hash=c_hash, llm_only=False)
         assert latest is not None and latest.check_id == rule.check_id
+
+    def test_latest_check_kinds(self) -> None:
+        c_hash = D.content_hash("hello")
+        old_test = record(source(1), llm_verdict(0.1), kind="a_b_test")
+        assert D.latest_check(c_hash=c_hash) is None
+        # A cached verdict is found if there is nothing else, e.g. reusing A/B test samples.
+        verdict = cached_verdict()
+        assert verdict is not None
+        cached = record(source(2), verdict)
+        latest = D.latest_check(c_hash=c_hash)
+        assert latest is not None and latest.check_id == cached.check_id
+        resample = record(source(1), llm_verdict(0.1), kind="resample")
+        new_test = record(source(3), llm_verdict(0.1), kind="a_b_test")
+        assert new_test.check_id > old_test.check_id
+        latest = D.latest_check(c_hash=c_hash)
+        assert latest is not None and latest.check_id == resample.check_id
+        latest = D.latest_check(c_hash=c_hash, a_b_test=True)
+        assert latest is not None and latest.check_id == new_test.check_id
 
     def test_actions_attached_to_check(self) -> None:
         result = record(source(1), rule_verdict(True))
