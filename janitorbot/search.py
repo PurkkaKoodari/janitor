@@ -30,7 +30,7 @@ from janitorbot.db import (
     latest_check,
     text_hash,
 )
-from janitorbot.describe import describe_sample, pack_parts
+from janitorbot.describe import describe_sample, hidden_samples, pack_parts
 from janitorbot.messages import ParsedMessage
 from janitorbot.names import fetch_chat_name, fetch_user_name
 from janitorbot.spam import prepare_llm_content
@@ -90,7 +90,7 @@ async def describe_check(bot: Bot, check: RecordedCheck) -> list[str]:
     """
     Describe a recorded check: a header with the message, verdict and actions, and each LLM sample
     with its reasoning. Reused samples include the message they were originally taken for, unless
-    it is the same as for the previous sample.
+    it is the same as for the previous sample. Some are left out if there are many.
     """
     kind = "A/B test for message" if check.kind == "a_b_test" else "Message"
     header = f"{kind} {await _describe_message(bot, check)}: "
@@ -123,8 +123,11 @@ async def describe_check(bot: Bot, check: RecordedCheck) -> list[str]:
 
     parts = [header]
     origins = {origin.check_id: origin for origin in checks_by_id(check.origin_check_ids)}
+    hidden, hidden_desc = hidden_samples(check)
     previous: RecordedCheck | None = None
     for index, sample in enumerate(check.samples, 1):
+        if sample in hidden:
+            continue
         origin = None if sample.origin_check_id is None else origins[sample.origin_check_id]
         reasoning = sample.reasoning
         if not reasoning and origin and origin.purged and not check.purged:
@@ -146,7 +149,7 @@ async def describe_check(bot: Bot, check: RecordedCheck) -> list[str]:
         )
         previous = origin
 
-    return parts
+    return parts + hidden_desc
 
 
 async def reply_checks(bot: Bot, msg: Message, checks: list[RecordedCheck]) -> None:

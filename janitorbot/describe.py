@@ -17,8 +17,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 
+from janitorbot.db import RecordedCheck
 from janitorbot.models import Verdict
 
 # The maximum length of text sent in a single message.
@@ -61,15 +62,36 @@ def describe_sample(
     return (text + reasoning_line(reasoning)).lstrip("\n")
 
 
+def hidden_samples(check: Verdict | RecordedCheck) -> tuple[Container[object], list[str]]:
+    """
+    For cached checks, return which of the samples to leave out to keep the description short: all
+    but the 2 lowest, the 2 highest and the 1 or 2 median ones. Also return a description of how
+    many samples were left out, if any.
+    """
+    if not check.cached:
+        # Verdicts that aren't entirely cached are described in full.
+        return set[None](), []
+    reused = [sample for sample in check.samples if sample.prob is not None]
+    ordered = sorted(reused, key=lambda sample: sample.prob or 0.0)
+    count = len(ordered)
+    shown = {0, 1, (count - 1) // 2, count // 2, count - 2, count - 1}
+    hidden = {sample for position, sample in enumerate(ordered) if position not in shown}
+    if not hidden:
+        return set[None](), []
+    return hidden, [f"{len(hidden)} more reused sample{"s" if len(hidden) > 1 else ""} not shown."]
+
+
 def describe_samples(verdict: Verdict) -> list[str]:
     """
-    Describe each LLM sample of the verdict with its reasoning, including cached ones. The
-    probability is only included if there are multiple samples.
+    Describe each LLM sample of the verdict with its reasoning, leaving some out if there are many
+    cached ones. The probability is only included if there are multiple samples.
     """
+    hidden, hidden_desc = hidden_samples(verdict)
     return [
         describe_sample(index, len(verdict.samples), prob=sample.prob, reasoning=sample.reasoning)
         for index, sample in enumerate(verdict.samples, 1)
-    ]
+        if sample not in hidden
+    ] + hidden_desc
 
 
 def describe_probability(verdict: Verdict) -> str:

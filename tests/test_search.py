@@ -11,9 +11,9 @@ from telegram import Bot, Chat, Message, User
 from janitorbot import db as D
 from janitorbot import search, spam
 from janitorbot.config import cfg
-from janitorbot.describe import MAX_TEXT_LENGTH, pack_parts
+from janitorbot.describe import MAX_TEXT_LENGTH, describe_samples, hidden_samples, pack_parts
 from janitorbot.messages import ParsedMessage, parse_message
-from janitorbot.models import MessageSource, Sample, Verdict
+from janitorbot.models import FailedSample, MessageSource, Sample, SampleMeta, Verdict
 
 ADMIN = 1
 TEXT = "this message is long enough for the LLM"
@@ -157,6 +157,61 @@ def test_evaluation_shows_all_samples(
         assert f"verdicts {"agree" if a_spam == b_spam else "differ"}" in replies
         assert ("cached" in replies) == (message_id == 2)
     assert llm.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("count", "hidden"),
+    [(0, []), (1, []), (5, []), (6, []), (7, [2, 4]), (8, [2, 5]), (9, [2, 3, 5, 6])],
+)
+def test_hidden_samples(count: int, hidden: list[int]) -> None:
+    """The 2 lowest, 2 highest and 1-2 median samples are shown, regardless of their order."""
+    samples = [Sample(i / 10, "") for i in range(count)]
+    for ordered in (samples, samples[::-1]):
+        cached = Verdict(spam=False, reasoning="", samples=ordered, method="cached")
+        result, description = hidden_samples(cached)
+        assert [i for i, sample in enumerate(samples) if sample in result] == hidden
+        assert description == ([f"{len(hidden)} more reused samples not shown."] if hidden else [])
+
+
+def test_many_cached_samples_limited() -> None:
+    """Evaluations and searches limit the samples of cached checks, but not of others."""
+
+    async def prepare() -> spam.LLMInput:
+        content = await spam.prepare_llm_content(ParsedMessage(text=TEXT))
+        return spam.prepare_llm_input(content, "testing", cfg.llm)
+
+    def describe(source: MessageSource, result: Verdict, failed_calls: int = 0) -> list[str]:
+        check_id = spam.record_checked_message(source, content, result).check_id
+        for _ in range(failed_calls):
+            D.record_failed_call(check_id, FailedSample("bad", SampleMeta(latency_ms=1)))
+        (check,) = D.checks_by_id([check_id])
+        return asyncio.run(search.describe_check(cast(Bot, AsyncMock()), check))[1:]
+
+    content = asyncio.run(prepare())
+    fresh = verdict("old", *(i / 10 for i in range(1, 10)))
+    assert len(describe_samples(fresh)) == 9
+    assert len(describe(MessageSource(-1, 1, 0, 5), fresh)) == 9
+
+    cached = D.cached_verdict(content.sp_hash, content.c_hash, cfg.llm.threshold)
+    assert cached is not None
+    for parts in (describe_samples(cached), describe(MessageSource(-1, 2, 0, 5), cached)):
+        assert [part.split(":")[0] for part in parts[:-1]] == [
+            f"Sample {i}/9" for i in (1, 2, 5, 8, 9)
+        ]
+        assert parts[-1] == "4 more reused samples not shown."
+
+    # Failed calls of a cached check, e.g. a resample, are always shown and not counted as reused.
+    parts = describe(MessageSource(-1, 3, 0, 5), cached, failed_calls=2)
+    assert [part.split(":")[0] for part in parts[:-1]] == [
+        *(f"Sample {i}/11" for i in (1, 2, 5, 8, 9)),
+        "Sample 10/11 failed",
+        "Sample 11/11 failed",
+    ]
+    assert parts[-1] == "4 more reused samples not shown."
+
+    # Partly reused checks are shown in full.
+    mixed = Verdict.from_samples([*cached.samples, Sample(0.31, "fresh")], cfg.llm.threshold)
+    assert len(describe(MessageSource(-1, 4, 0, 5), mixed)) == 10
 
 
 def test_pack_parts() -> None:
