@@ -211,7 +211,7 @@ class TestCache:
         recorded = check(reused.check_id)
         assert recorded.method == "cached" and recorded.cached
         assert recorded.origin_check_ids == [first.check_id]
-        assert recorded.samples[0].reasoning is None
+        assert recorded.samples[0].reasoning == "r"  # From the original sample.
         # Reused samples don't count again.
         again = cached_verdict()
         assert again is not None and len(again.samples) == 1
@@ -224,7 +224,7 @@ class TestCache:
         recorded = check(record(source(2), extended, kind="resample").check_id)
         assert recorded.method == "llm"
         assert [(s.reasoning, s.origin_check_id is not None) for s in recorded.samples] == [
-            (None, True),
+            ("r", True),
             ("new", False),
         ]
 

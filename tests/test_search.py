@@ -45,10 +45,76 @@ def test_search_includes_latest_a_b_test() -> None:
     spam.record_checked_message(source, content, verdict("primary", 0.1, 0.2))
     spam.record_checked_message(source, content, verdict("newer", 0.8), "a_b_test")
     replies = run_search(TEXT)
-    for expected in ("primary 0.1", "primary 0.2", "A/B test: spam", "newer 0.8"):
+    for expected in ("primary 0.1", "primary 0.2", "A/B test for message 1 ", "newer 0.8"):
         assert expected in replies
     assert replies.index("primary") < replies.index("newer")
     assert "test 0.9" not in replies
+
+
+def test_search_finds_non_llm_check() -> None:
+    """Verdicts reached without the LLM have no probability, only the verdict and reasoning."""
+    regex = Verdict.spam_by("regex", "Matched spam regex: long")
+    spam.record_checked_message(MessageSource(-1, 1, 0, 5), ParsedMessage(text=TEXT), regex)
+    replies = run_search(TEXT)
+    assert "\nVerdict: spam\nReasoning: Matched spam regex: long" in replies
+    assert "probability" not in replies
+
+
+def test_reused_samples_show_origin() -> None:
+    """Reused samples are shown with their reasoning, and their original message when it changes."""
+
+    async def prepare() -> spam.LLMInput:
+        content = await spam.prepare_llm_content(ParsedMessage(text=TEXT))
+        return spam.prepare_llm_input(content, "testing", cfg.llm)
+
+    def cached() -> Verdict:
+        result = D.cached_verdict(content.sp_hash, content.c_hash, cfg.llm.threshold)
+        assert result is not None
+        return result
+
+    def describe(result: D.RecordResult) -> list[str]:
+        (check,) = D.checks_by_id([result.check_id])
+        return asyncio.run(search.describe_check(cast(Bot, AsyncMock()), check))
+
+    content = asyncio.run(prepare())
+    first = spam.record_checked_message(
+        MessageSource(-1, 1, 0, 5), content, verdict("first", 0.1, 0.2)
+    )
+    second = spam.record_checked_message(
+        MessageSource(-1, 2, 0, 5, edited_at=60), content, verdict("second", 0.3)
+    )
+    header, *samples = describe(second)
+    assert "\nEdited at " in header
+    assert samples == ["Reasoning: second 0.3"]
+
+    # A fully cached check.
+    reused = spam.record_checked_message(MessageSource(-1, 3, 0, 5), content, cached())
+    header, *samples = describe(reused)
+    assert header.startswith("Message 3 sent by")
+    assert header.endswith("\nVerdict: not spam, probability 0.20")
+    assert ["Reused from message 1 " in text for text in samples] == [True, False, False]
+    assert ["Reused from message 2 " in text for text in samples] == [False, False, True]
+    for text, reasoning in zip(samples, ("first 0.1", "first 0.2", "second 0.3"), strict=True):
+        assert text.endswith(f"\nReasoning: {reasoning}")
+
+    # A check that adds a fresh sample to the reused ones.
+    mixed = Verdict.from_samples([*cached().samples, Sample(0.4, "fresh")], cfg.llm.threshold)
+    resample = spam.record_checked_message(
+        MessageSource(-1, 4, 0, 5), content, mixed, kind="resample"
+    )
+    _, *samples = describe(resample)
+    assert sum("Reused from" in text for text in samples) == 2
+    assert samples[-1] == "Sample 4/4: spam probability 0.40\nReasoning: fresh"
+
+    # The original check has been purged, but the check reusing it hasn't.
+    D.cursor.execute("UPDATE samples SET reasoning = NULL WHERE check_id = ?", [first.check_id])
+    D.cursor.execute("UPDATE checks SET purged = TRUE WHERE check_id = ?", [first.check_id])
+    _, *samples = describe(reused)
+    assert [text.endswith("Reasoning: purged due to age") for text in samples] == [
+        True,
+        True,
+        False,
+    ]
 
 
 @pytest.mark.parametrize("a_spam", [False, True])

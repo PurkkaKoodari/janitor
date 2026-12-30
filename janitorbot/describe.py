@@ -37,20 +37,35 @@ def describe_sample(
     prob: float | None,
     reasoning: str | None = None,
     error: str | None = None,
-    reused: bool = False,
+    origin: str | None = None,
 ) -> str:
-    """Describe an LLM sample, or a failed call if prob is None, by its 1-based index of count."""
-    name = f"Sample {index}/{count}" if count > 1 else "Sample"
+    """
+    Describe an LLM sample, or a failed call if prob is None, by its 1-based index of count. For
+    reused samples, origin describes the message the sample was originally taken for.
+
+    The probability of an only sample is left out, as it is the same as the verdict's. The result
+    is empty if there is nothing else to describe.
+    """
+    if count > 1:
+        name = f"Sample {index}/{count}"
+        if prob is None:
+            return f"{name} failed: {error}"
+        text = f"{name}: spam probability {prob:.2f}"
+        if origin:
+            text += f"\nReused from {origin}"
+        return text + reasoning_line(reasoning)
+
     if prob is None:
-        return f"{name} failed: {error}"
-    text = f"{name}: spam probability {prob:.2f}" if count > 1 else f"Spam probability {prob:.2f}"
-    if reused:
-        return f"{text} (reused from an earlier check)"
-    return text + reasoning_line(reasoning)
+        return f"Error: {error}"
+    text = f"Sample reused from {origin}" if origin else ""
+    return (text + reasoning_line(reasoning)).lstrip("\n")
 
 
 def describe_samples(verdict: Verdict) -> list[str]:
-    """Describe each LLM sample of the verdict with its reasoning, including cached ones."""
+    """
+    Describe each LLM sample of the verdict with its reasoning, including cached ones. The
+    probability is only included if there are multiple samples.
+    """
     return [
         describe_sample(index, len(verdict.samples), prob=sample.prob, reasoning=sample.reasoning)
         for index, sample in enumerate(verdict.samples, 1)

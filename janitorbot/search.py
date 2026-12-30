@@ -41,16 +41,6 @@ def _format_time(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _describe_outcome(check: RecordedCheck) -> str:
-    """Describe the kind and result of a check."""
-    prefix = "A/B test: " if check.kind == "a_b_test" else ""
-    if check.status == "pending":
-        return f"{prefix}check in progress"
-    if check.status == "failed":
-        return f"{prefix}check failed"
-    return f"{prefix}spam" if check.spam else f"{prefix}not spam"
-
-
 def _describe_actions(check: RecordedCheck) -> list[str]:
     """Describe the actions taken on the checked message and its sender due to the check."""
     descriptions: list[str] = []
@@ -89,53 +79,72 @@ def _describe_actions(check: RecordedCheck) -> list[str]:
     return descriptions
 
 
-async def describe_check(bot: Bot, check: RecordedCheck, nested: bool = False) -> list[str]:
-    """Describe a recorded check: a header and each LLM sample with its reasoning."""
+async def _describe_message(bot: Bot, check: RecordedCheck) -> str:
+    """Describe the checked message: its ID, sender, chat and send time."""
     chat = await fetch_chat_name(bot, check.chat_id)
     sender = await fetch_user_name(bot, check.chat_id, check.sender_id)
-    parts = [
-        f"Message {check.message_id} sent by {sender} in {chat} at "
-        f"{_format_time(check.sent_at)}"
-    ]
+    return f"{check.message_id} sent by {sender} in {chat} at {_format_time(check.sent_at)}"
+
+
+async def describe_check(bot: Bot, check: RecordedCheck) -> list[str]:
+    """
+    Describe a recorded check: a header with the message, verdict and actions, and each LLM sample
+    with its reasoning. Reused samples include the message they were originally taken for, unless
+    it is the same as for the previous sample.
+    """
+    kind = "A/B test for message" if check.kind == "a_b_test" else "Message"
+    header = f"{kind} {await _describe_message(bot, check)}: "
     if check.edited_at:
-        parts[0] += f"\nEdited at {_format_time(check.edited_at)}"
+        header += f"\nEdited at {_format_time(check.edited_at)}"
+    if check.kind == "resample":
+        header += "\nReevaluated after a similar message was flagged as spam."
 
-    if not nested:
-        parts[0] += f": {_describe_outcome(check)}"
-        if check.kind == "resample":
-            parts[0] += "\nReevaluated after a similar message was flagged as spam."
-        for action in _describe_actions(check):
-            parts[0] += f"\n{action}"
+    if check.status == "pending":
+        header += "\nCheck in progress"
+    elif check.status == "failed":
+        header += "\nCheck failed"
+    else:
+        header += f"\nVerdict: {"spam" if check.spam else "not spam"}"
+        if check.prob is not None:
+            header += f", probability {check.prob:.2f}"
 
-    if check.cached:
-        originals = checks_by_id(check.origin_check_ids)
-        if not originals:
-            parts[0] += "\nCached reasoning used, original not found."
-        for original in originals:
-            header, *reasoning = await describe_check(bot, original, nested=True)
-            parts[0] += "\nCached reasoning used:\n" + header
-            parts.extend(reasoning)
-        return parts
+    for action in _describe_actions(check):
+        header += f"\n{action}"
 
     label = "Error" if check.status == "failed" else "Reasoning"
     if check.reasoning:
-        parts[0] += f"\n{label}: {check.reasoning}"
+        header += f"\n{label}: {check.reasoning}"
+    elif check.cached and not check.samples:
+        header += "\nCached reasoning used, original not found."
     elif check.purged:
-        parts[0] += f"\n{label} has been purged due to age."
+        header += f"\n{label} has been purged due to age."
     elif not check.samples:
-        parts[0] += f"\n{label} not available."
+        header += f"\n{label} not available."
 
+    parts = [header]
+    origins = {origin.check_id: origin for origin in checks_by_id(check.origin_check_ids)}
+    previous: RecordedCheck | None = None
     for index, sample in enumerate(check.samples, 1):
+        origin = None if sample.origin_check_id is None else origins[sample.origin_check_id]
+        reasoning = sample.reasoning
+        if not reasoning and origin and origin.purged and not check.purged:
+            # The header only mentions purging if the check itself has been purged.
+            reasoning = "purged due to age"
         parts.append(
             describe_sample(
                 index,
                 len(check.samples),
                 prob=sample.prob,
-                reasoning=sample.reasoning,
+                reasoning=reasoning,
                 error=sample.error,
-                reused=sample.origin_check_id is not None,
+                origin=(
+                    f"message {await _describe_message(bot, origin)}"
+                    if origin and origin is not previous
+                    else None
+                ),
             )
         )
+        previous = origin
 
     return parts
 
@@ -145,7 +154,7 @@ async def reply_checks(bot: Bot, msg: Message, checks: list[RecordedCheck]) -> N
     Reply with the description of each check as separate messages.
 
     Cached verdicts are dropped if their message also has an uncached LLM verdict (besides A/B
-    tests), otherwise described with their original.
+    tests), otherwise described with the messages their samples are from.
     """
     messages_with_useful_checks = set(
         (check.chat_id, check.message_id)

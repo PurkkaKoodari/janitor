@@ -69,6 +69,7 @@ from janitorbot.llm import (
     DeferredLLMError,
     LLMError,
     RecordSample,
+    ReportError,
     Verdict,
     llm_check,
     llm_multisample,
@@ -194,7 +195,10 @@ def record_llm_error(source: MessageSource, error: LLMError) -> None:
     record_failed_call(source.check_id, error.failed_sample)
 
 
-def error_reporter(bot: Bot, source: MessageSource, is_evaluation: bool, prefix: str = ""):
+def error_reporter(
+    bot: Bot, source: MessageSource, is_evaluation: bool, prefix: str = ""
+) -> ReportError:
+    """Return a hook recording LLM errors to the database and reporting to admins, if configured."""
 
     async def report_error(error: LLMError) -> None:
         record_llm_error(source, error)
@@ -273,7 +277,7 @@ async def run_a_b_test(
                     ),
                 )
         except DeferredLLMError as error:
-            # Will be reported to the monitor asynchronously by report_error.
+            # Will be reported asynchronously by error_reporter, just fail the check.
             record_failed_check(b_source, content, error, kind="a_b_test")
             return
         record_checked_message(b_source, content, b_verdict, kind="a_b_test")
@@ -383,7 +387,7 @@ async def resample_group(bot: Bot, content: LLMInput, checks: list[RecordedCheck
                 ),
             )
         except DeferredLLMError as error:
-            # Will be reported to the monitor asynchronously by report_error.
+            # Will be reported asynchronously by error_reporter, just fail the check.
             record_failed_check(first, content, error, kind="resample")
             return
 
@@ -538,30 +542,12 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
         if verdict:
             logger.info("Using cached verdict, spam probability: %.2f", verdict.prob)
         else:
-
-            async def report_error(error: LLMError) -> None:
-                record_llm_error(source, error)
-                # Report to the super admin if configured.
-                reported_to = None
-                if error.should_report and not cfg.quiet:
-                    reported_to = cfg.admins[0]
-                    await bot.send_message(
-                        **source.reply_arguments(cfg.admins[0]),
-                        text=str(error)[:4095],
-                    )
-                # Always report fatal errors in evaluations to the evaluating admin.
-                if error.fatal and is_evaluation and source.sender_id != reported_to:
-                    await bot.send_message(
-                        **source.reply_arguments(source.sender_id),
-                        text=str(error)[:4095],
-                    )
-
             logger.info("LLM checking message...")
             verdict = await llm_check(
                 prepared.user_message,
                 prepared.system_prompt,
                 record_sample=sample_recorder(source, prepared),
-                report_error=report_error,
+                report_error=error_reporter(bot, source, is_evaluation=is_evaluation),
             )
 
         already_spam = False
@@ -627,7 +613,7 @@ async def check_spam(bot: Bot, msg: Message, parsed: ParsedMessage) -> bool:
 
         return not verdict.spam and not already_spam
     except DeferredLLMError as error:
-        # Fail open to avoid false positives. Will be reported asynchronously by report_error.
+        # Fail open to avoid false positives. Will be reported asynchronously by error_reporter.
         record_failed_check(source, prepared, error)
         return True
 
@@ -825,6 +811,8 @@ async def attempt_delete_ban(
     sender_name = source.sender_name or await fetch_user_name(bot, chat_id, source.sender_id)
 
     if monitor:
+        # Evaluations show all samples, others only the median sample's reasoning.
+        all_samples = describe_samples(verdict) if is_admin_dm else []
         parts: list[str] = []
         if not is_admin_dm:
             parts.append(f"Posted by {sender_name} in {chat_name}")
@@ -836,14 +824,12 @@ async def attempt_delete_ban(
             parts.append(no_delete)
         if no_ban:
             parts.append(no_ban)
-        # Evaluations show all samples, others only the median sample's reasoning.
-        samples = describe_samples(verdict) if is_admin_dm else []
-        if verdict.reasoning and not samples:
+        if verdict.reasoning and not all_samples:
             parts.append(f"Reasoning: {verdict.reasoning}")
 
         report_messages = [
             await bot.send_message(chat_id=monitor, reply_to_message_id=reply_to, text=text)
-            for text in pack_parts(["\n".join(parts), *samples])
+            for text in pack_parts(["\n".join(parts), *all_samples])
         ]
         record_action(
             "report",

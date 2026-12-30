@@ -608,7 +608,7 @@ class RecordedSample:
     prob: float | None
     """The spam probability, None if the LLM call failed."""
     reasoning: str | None
-    """The reasoning, None if reused, purged or failed."""
+    """The reasoning (of the original sample, if reused), None if purged or failed."""
     error: str | None
     """The error of a failed LLM call."""
     origin_check_id: int | None
@@ -714,7 +714,9 @@ def _select_checks(conditions: str, params: Sequence[object]) -> list[RecordedCh
     if checks:
         cursor.execute(
             f"""
-            SELECT s.check_id, s.sample_id, s.prob, s.reasoning, s.error, o.check_id
+            SELECT
+                s.check_id, s.sample_id, s.prob, COALESCE(s.reasoning, o.reasoning), s.error,
+                o.check_id
             FROM samples s
             LEFT JOIN samples o ON o.sample_id = s.reused_sample_id
             WHERE s.check_id IN ({", ".join("?" * len(checks))})
